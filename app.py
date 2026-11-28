@@ -2,7 +2,6 @@ import os
 import json
 import time
 import random
-import hashlib
 from urllib.parse import quote
 from datetime import datetime, date
 
@@ -17,7 +16,7 @@ from dotenv import load_dotenv
 # =====================================================
 
 st.set_page_config(
-    page_title="FinQuest AI — Ruang Akuntansi, Kuis & Mabar",
+    page_title="FinQuest AI — Ruang Akuntansi, Kuis, Siklus Jurnal & Dosen",
     page_icon="🔥",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -50,15 +49,19 @@ if not GEMINI_API_KEY:
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
+
 @st.cache_resource
 def get_shared_mabar_rooms() -> dict:
-    """
-    Penyimpanan bersama di memori server agar pemain dari perangkat berbeda (HP/Laptop lain)
-    yang masuk ke Kode Room yang sama mendapatkan paket soal yang sama dan saling melihat skor.
-    """
-    return {}
+    """Penyimpanan bersama di memori server untuk Mabar lintas perangkat dan paket soal dosen."""
+    return {
+        "rooms": {},
+        "dosen_exams": {}
+    }
 
-SHARED_ROOMS = get_shared_mabar_rooms()
+
+SHARED_STORE = get_shared_mabar_rooms()
+SHARED_ROOMS = SHARED_STORE["rooms"]
+SHARED_EXAMS = SHARED_STORE["dosen_exams"]
 
 # =====================================================
 # 4. CONSTANTS, CATALOGS & VERIFIED SOURCES
@@ -232,6 +235,24 @@ MATERI_DETAILS = {
 
 MATERI_AKUNTANSI = list(MATERI_DETAILS.keys())
 
+ACCOUNT_CATEGORIES = {
+    "Kas": "Aset",
+    "Piutang Usaha": "Aset",
+    "Perlengkapan": "Aset",
+    "Peralatan": "Aset",
+    "Persediaan": "Aset",
+    "Utang Usaha": "Liabilitas",
+    "Modal Pemilik": "Ekuitas",
+    "Prive": "Ekuitas",
+    "Pendapatan Jasa": "Pendapatan",
+    "Pendapatan Usaha": "Pendapatan",
+    "Beban Perlengkapan": "Beban",
+    "Beban Gaji": "Beban",
+    "Beban Sewa": "Beban",
+    "Beban Listrik & Air": "Beban",
+    "Beban Operasional": "Beban"
+}
+
 ENGLISH_TERMS_BANK = [
     {
         "term": "Accrual Basis",
@@ -330,7 +351,6 @@ def record_daily_play():
 
 
 def resolve_active_gemini_models() -> list[str]:
-    """Mendapatkan model aktif yang tersedia di akun/API dengan prioritas gemini-2.5-flash."""
     preferred = ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.0-flash"]
     discovered = []
     try:
@@ -394,17 +414,18 @@ def pick_relevant_sources(query_text: str) -> list[dict]:
 
 
 def ask_prof_gemini(question: str, nickname: str, jenjang: str, bahasa: str) -> tuple[str, list[dict], str | None]:
+    """Menjawab pertanyaan, membantu tugas, dan menyertakan sumber terpercaya + tabel bila relevan."""
     prompt = f"""
 Kamu adalah "Prof", mentor akuntansi yang ramah, seru, jelas, dan penjelasannya sangat mudah dipahami untuk jenjang "{jenjang}".
 Sapa pengguna dengan nama panggilan "{nickname}" secara santai dan akrab.
 Gunakan bahasa "{bahasa}".
 
-Jawab pertanyaan ini secara langsung, tepat sasaran, dan lengkap:
+Jawab pertanyaan atau bantu tugas berikut secara langsung, runtut, dan tepat sasaran:
 "{question}"
 
 Aturan:
-1. Jawab tepat sesuai isi pertanyaan "{question}" (jangan memberi jawaban umum yang tidak nyambung dengan pertanyaan).
-2. Jika pertanyaan terbantu dengan perbandingan, klasifikasi, contoh jurnal/perhitungan, atau komponen, sertakan tabel Markdown yang rapi pada baris terpisah (menggunakan '|' dan '---').
+1. Jawab tepat sesuai isi pertanyaan/tugas (jika diminta menyelesaikan tugas atau membuat jurnal, uraikan konsep, langkah/perhitungan, hasil, dan sumber rujukan).
+2. Jika pertanyaan terbantu dengan tabel (misalnya jurnal Debit/Kredit, perbandingan, klasifikasi akun, atau komponen), sertakan tabel Markdown yang rapi pada baris terpisah (menggunakan '|' dan '---').
 3. Sertakan bagian "Sumber Rujukan" di akhir jawaban menggunakan URL resmi yang valid dan bisa diakses (misalnya IAI: https://web.iai.id/ , IFRS: https://www.ifrs.org/ , KSAP: https://www.ksap.org/ , BPK: https://www.bpk.go.id/ , JDIH Kemendagri: https://jdih.kemendagri.go.id/ , LKPP: https://jdih.lkpp.go.id/).
 4. Jangan gunakan tanda ** atau # di awal judul.
 """
@@ -428,9 +449,9 @@ Aturan:
 
                     table_rows = [
                         {
-                            "Pertanyaan / Topik": question[:65],
-                            "Fokus Pembahasan": "Pengertian, mekanisme/pencatatan, dan contoh sesuai konteks",
-                            "Acuan Standar / Sumber": "IAI (https://web.iai.id/) / IFRS (https://www.ifrs.org/)"
+                            "Topik / Tugas": question[:65],
+                            "Fokus Pembahasan": "Langkah penyelesaian, aturan/konsep, dan contoh praktis",
+                            "Sumber Rujukan": "IAI (https://web.iai.id/) / IFRS (https://www.ifrs.org/)"
                         }
                     ]
                     return cleaned, table_rows, None
@@ -444,9 +465,18 @@ Aturan:
     return "", [], last_err
 
 
-def generate_quiz_batch(topic: str, jenjang: str, bahasa: str, count: int, seed_offset: int = 0) -> list[dict]:
+def generate_quiz_batch(
+    topic: str,
+    jenjang: str,
+    bahasa: str,
+    count: int,
+    seed_offset: int = 0,
+    assessment_type: str = "Kuis",
+    difficulty: str = "Menengah"
+) -> list[dict]:
     prompt = f"""
-Buatlah tepat {count} soal pilihan ganda berkualitas tentang "{topic}" untuk jenjang "{jenjang}" dalam bahasa "{bahasa}".
+Buatlah tepat {count} soal pilihan ganda berkualitas untuk asesmen jenis "{assessment_type}" dengan tingkat kesulitan "{difficulty}"
+pada topik "{topic}" untuk jenjang "{jenjang}" dalam bahasa "{bahasa}".
 Aturan penting:
 1. Setiap soal memiliki 4 pilihan jawaban (tanpa awalan huruf/simbol di dalam teks opsi).
 2. Letakkan jawaban yang benar di posisi indeks acak (0, 1, 2, atau 3) — jangan selalu di indeks 0.
@@ -506,25 +536,25 @@ Seed variasi: {seed_offset}-{random.randint(1000, 9999)}
 
     fallback_templates = [
         (
-            f"Dalam konteks {topic} untuk {jenjang}, prinsip utama yang menjaga keandalan informasi keuangan adalah...",
+            f"[{assessment_type} - {difficulty}] Dalam konteks {topic} untuk {jenjang}, prinsip utama yang menjaga keandalan informasi keuangan adalah...",
             ["Penyajian jujur dan dapat diverifikasi", "Memilih angka paling menguntungkan saja", "Mengabaikan bukti transaksi kecil", "Menunda pencatatan hingga akhir tahun"],
             0,
             f"Pada {topic}, informasi yang andal harus mencerminkan substansi ekonomi secara jujur dan didukung bukti yang dapat diverifikasi."
         ),
         (
-            f"Apa fungsi utama pengendalian internal dalam topik {topic}?",
+            f"[{assessment_type} - {difficulty}] Apa fungsi utama pengendalian internal dalam topik {topic}?",
             ["Mempercepat penghapusan catatan", "Melindungi aset dan mencegah kekeliruan atau kecurangan", "Menghilangkan kebutuhan rekonsiliasi", "Menyamakan seluruh tarif pajak"],
             1,
             "Pengendalian internal dirancang untuk mengamankan aset, menjaga keakuratan data, dan mendorong kepatuhan prosedur."
         ),
         (
-            f"Ketika terjadi selisih antara catatan dan realisasi pada {topic}, langkah analitis pertama yang tepat adalah...",
+            f"[{assessment_type} - {difficulty}] Ketika terjadi selisih antara catatan dan realisasi pada {topic}, langkah analitis pertama yang tepat adalah...",
             ["Menghapus baris yang berselisih", "Menelusuri dokumen sumber dan waktu pencatatan", "Mengubah saldo awal secara sepihak", "Mengabaikan selisih tanpa catatan"],
             1,
             "Penelusuran ke dokumen sumber serta ketepatan periode/klasifikasi membantu menemukan akar penyebab selisih secara akurat."
         ),
         (
-            f"Mengapa dokumentasi dan pelaporan transparan penting dalam {topic}?",
+            f"[{assessment_type} - {difficulty}] Mengapa dokumentasi dan pelaporan transparan penting dalam {topic}?",
             ["Agar laporan sulit dipahami pihak luar", "Mendukung akuntabilitas dan pengambilan keputusan", "Mengurangi tanggung jawab pengelola", "Menggantikan verifikasi bukti"],
             1,
             "Transparansi dan dokumentasi yang rapi memperkuat akuntabilitas serta menjadi dasar keputusan yang terukur."
@@ -546,6 +576,109 @@ Seed variasi: {seed_offset}-{random.randint(1000, 9999)}
         idx += 1
 
     return questions[:count]
+
+
+def parse_amount_from_text(text: str) -> float:
+    """Mengekstrak nominal angka dari kalimat transaksi biasa (misal: 50.000.000 atau 50jt)."""
+    cleaned_digits = "".join(ch if ch.isdigit() else " " for ch in (text or ""))
+    tokens = [t for t in cleaned_digits.split() if t.isdigit()]
+    if tokens:
+        joined = "".join(tokens)
+        try:
+            val = float(joined)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    lower = (text or "").lower()
+    for unit, mult in [("miliar", 1_000_000_000), ("jt", 1_000_000), ("juta", 1_000_000), ("rb", 1_000), ("ribu", 1_000)]:
+        if unit in lower:
+            prefix = lower.split(unit)[0].strip().split()[-1].replace(",", ".")
+            try:
+                num = float("".join(c for c in prefix if c.isdigit() or c == "."))
+                if num > 0:
+                    return num * mult
+            except ValueError:
+                pass
+    return 1000000.0
+
+
+def draft_journal_from_sentence(sentence: str, tx_date: str) -> tuple[str, list[dict]]:
+    """Menyusun draf jurnal (Akun, Posisi, Nominal) dari kalimat transaksi biasa."""
+    nominal = parse_amount_from_text(sentence)
+    s = (sentence or "").lower()
+
+    prompt = f"""
+Ubah kalimat transaksi akuntansi berikut menjadi draf jurnal umum dengan tepat 2 baris (1 Debit dan 1 Kredit).
+Kalimat transaksi: "{sentence}"
+Nominal terdeteksi: {int(nominal)}
+
+Gunakan nama akun standar yang jelas (contoh: Kas, Modal Pemilik, Perlengkapan, Peralatan, Piutang Usaha, Utang Usaha, Pendapatan Jasa, Beban Gaji, Beban Sewa).
+Kembalikan HANYA JSON valid:
+[
+  {{"Akun": "Nama Akun Debit", "Posisi": "debit", "Nominal": {int(nominal)}}},
+  {{"Akun": "Nama Akun Kredit", "Posisi": "kredit", "Nominal": {int(nominal)}}}
+]
+"""
+    for model_id in resolve_active_gemini_models():
+        try:
+            resp = client.models.generate_content(model=model_id, contents=prompt)
+            txt = (resp.text or "").strip()
+            if "```" in txt:
+                for p in txt.split("```"):
+                    p_c = p.strip()
+                    if p_c.startswith("json"):
+                        p_c = p_c[4:].strip()
+                    if p_c.startswith("["):
+                        txt = p_c
+                        break
+            data = json.loads(txt)
+            if isinstance(data, list) and len(data) >= 2:
+                rows = []
+                for r in data[:4]:
+                    acc = clean_ai_text(str(r.get("Akun", "Kas")))
+                    pos = str(r.get("Posisi", "debit")).lower().strip()
+                    pos = "kredit" if "kred" in pos else "debit"
+                    try:
+                        nom = float(r.get("Nominal", nominal))
+                    except Exception:
+                        nom = nominal
+                    rows.append({
+                        "Tanggal": tx_date,
+                        "Keterangan": sentence.strip(),
+                        "Akun": acc,
+                        "Posisi": pos,
+                        "Nominal": nom
+                    })
+                return sentence.strip(), rows
+        except Exception:
+            continue
+
+    # Aturan heuristik lokal jika AI sedang tidak terjangkau
+    if "modal" in s:
+        acc_d, acc_k = "Kas", "Modal Pemilik"
+    elif "perlengkapan" in s and ("kredit" in s or "utang" in s):
+        acc_d, acc_k = "Perlengkapan", "Utang Usaha"
+    elif "perlengkapan" in s:
+        acc_d, acc_k = "Perlengkapan", "Kas"
+    elif "peralatan" in s and ("kredit" in s or "utang" in s):
+        acc_d, acc_k = "Peralatan", "Utang Usaha"
+    elif "peralatan" in s:
+        acc_d, acc_k = "Peralatan", "Kas"
+    elif "gaji" in s:
+        acc_d, acc_k = "Beban Gaji", "Kas"
+    elif "sewa" in s:
+        acc_d, acc_k = "Beban Sewa", "Kas"
+    elif "pendapatan" in s or "jasa" in s:
+        acc_d, acc_k = "Kas", "Pendapatan Jasa"
+    else:
+        acc_d, acc_k = "Beban Operasional", "Kas"
+
+    rows = [
+        {"Tanggal": tx_date, "Keterangan": sentence.strip(), "Akun": acc_d, "Posisi": "debit", "Nominal": nominal},
+        {"Tanggal": tx_date, "Keterangan": sentence.strip(), "Akun": acc_k, "Posisi": "kredit", "Nominal": nominal}
+    ]
+    return sentence.strip(), rows
 
 
 # =====================================================
@@ -580,9 +713,9 @@ if "prof_messages" not in st.session_state:
         {
             "role": "assistant",
             "content": (
-                "Halo! Prof di sini siap nemenin kamu diskusi akuntansi dengan santai, jelas, "
-                "pakai tabel kalau perlu, dan lengkap dengan sumber rujukan yang bisa kamu cek sendiri. "
-                "Mau tanya apa hari ini?"
+                "Halo! Prof di sini siap nemenin kamu diskusi akuntansi sekaligus bantu selesaikan tugas "
+                "dengan penjelasan yang jelas, tabel bila perlu, dan sumber rujukan yang bisa diakses. "
+                "Mau tanya konsep atau minta bantu tugas apa hari ini?"
             ),
             "table_data": []
         }
@@ -594,6 +727,7 @@ if "quiz_state" not in st.session_state:
         "finished": False,
         "topic": MATERI_AKUNTANSI[0],
         "jenjang": "Mahasiswa/i",
+        "assessment_type": "Kuis",
         "total_questions": 10,
         "questions": [],
         "current_idx": 0,
@@ -611,8 +745,16 @@ if "mabar_client" not in st.session_state:
         "history": []
     }
 
-if "task_history" not in st.session_state:
-    st.session_state.task_history = []
+if "ledger_state" not in st.session_state:
+    st.session_state.ledger_state = {
+        "draft_keterangan": "",
+        "draft_tanggal": date.today().isoformat(),
+        "draft_rows": [],
+        "posted_entries": []
+    }
+
+if "dosen_last_package" not in st.session_state:
+    st.session_state.dosen_last_package = None
 
 if "materi_deep_read" not in st.session_state:
     st.session_state.materi_deep_read = {}
@@ -644,7 +786,7 @@ st.markdown(
     .block-container {{
         padding-top: 1.5rem !important;
         padding-bottom: 3rem !important;
-        max-width: 1220px;
+        max-width: 1240px;
     }}
 
     .fq-hero {{
@@ -882,8 +1024,8 @@ flame_text = f"🔥 Api {profile['streak_days']} Hari" if profile["flame_alive"]
 st.markdown(
     f"""
     <div class='fq-hero'>
-        <h1>FinQuest AI — Accounting Quiz & Learning Hub</h1>
-        <p>Kuis 1–100 soal, diskusi bareng Prof dengan tabel & sumber valid, serta mabar real-time lintas perangkat.</p>
+        <h1>FinQuest AI — Accounting Quiz, Prof & Journal Hub</h1>
+        <p>Kuis 1–100 soal, diskusi & bantu tugas bareng Prof AI, siklus jurnal otomatis, mabar lintas perangkat, dan mode Dosen.</p>
         <div class='fq-pills'>
             <span class='fq-pill'>👤 {profile['nickname']}</span>
             <span class='fq-pill'>🎓 {profile['jenjang']}</span>
@@ -898,15 +1040,16 @@ st.markdown(
 
 
 # =====================================================
-# 10. MAIN NAVIGATION TABS
+# 10. MAIN NAVIGATION TABS (BANTU TUGAS DIGABUNG KE PROF AI)
 # =====================================================
 
-tab_quiz, tab_prof, tab_mabar, tab_english, tab_tugas, tab_materi = st.tabs([
+tab_quiz, tab_prof, tab_jurnal, tab_dosen, tab_mabar, tab_english, tab_materi = st.tabs([
     "🎯 Kuis (1–100 Soal)",
-    "👨‍🏫 Ruang Prof",
+    "👨‍🏫 Prof AI (Diskusi & Bantu Tugas)",
+    "🧾 Draf Jurnal & Siklus",
+    "🎓 Mode Dosen (Kuis, Ulangan & UTS)",
     "🤝 Mabar Lintas Perangkat",
     "🌐 English Akuntansi",
-    "📚 Bantu Tugas",
     "📖 Materi & Varians"
 ])
 
@@ -917,12 +1060,35 @@ tab_quiz, tab_prof, tab_mabar, tab_english, tab_tugas, tab_materi = st.tabs([
 
 with tab_quiz:
     st.markdown(
-        "<div class='fq-card'><h4>Mode Kuis Akuntansi (60 Detik per Soal)</h4>"
-        "<p>Pilih jumlah soal sampai 100 soal, jenjang Siswa atau Mahasiswa/i, dan posisi kunci jawaban yang diacak merata.</p></div>",
+        "<div class='fq-card'><h4>Mode Kuis & Ujian Akuntansi (60 Detik per Soal)</h4>"
+        "<p>Pilih jumlah soal sampai 100 soal, jenjang Siswa atau Mahasiswa/i, atau muat paket soal buatan Dosen dengan kode ujian.</p></div>",
         unsafe_allow_html=True
     )
 
     qs = st.session_state.quiz_state
+
+    if SHARED_EXAMS:
+        with st.expander("Muat Paket Soal / Ulangan / UTS dari Dosen"):
+            exam_codes = list(SHARED_EXAMS.keys())
+            chosen_exam_code = st.selectbox("Pilih Kode Paket Dosen", exam_codes)
+            ex_obj = SHARED_EXAMS[chosen_exam_code]
+            st.write(f"Judul: {ex_obj['title']} | Jenis: {ex_obj['assessment_type']} | Topik: {ex_obj['topic']} ({len(ex_obj['questions'])} soal)")
+            if st.button("Mulai Paket Soal Dosen Ini"):
+                st.session_state.quiz_state = {
+                    "active": True,
+                    "finished": False,
+                    "topic": ex_obj["topic"],
+                    "jenjang": "Mahasiswa/i",
+                    "assessment_type": ex_obj["assessment_type"],
+                    "total_questions": len(ex_obj["questions"]),
+                    "questions": ex_obj["questions"],
+                    "current_idx": 0,
+                    "score": 0,
+                    "answers_log": [],
+                    "q_start_ts": datetime.now().timestamp()
+                }
+                record_daily_play()
+                st.rerun()
 
     col_q1, col_q2, col_q3 = st.columns([2.2, 1, 1])
     with col_q1:
@@ -944,7 +1110,9 @@ with tab_quiz:
                     jenjang=q_jenjang,
                     bahasa=profile["bahasa"],
                     count=take,
-                    seed_offset=batch_num * 10
+                    seed_offset=batch_num * 10,
+                    assessment_type="Kuis",
+                    difficulty="Menengah"
                 ))
                 remaining -= take
                 batch_num += 1
@@ -954,6 +1122,7 @@ with tab_quiz:
                 "finished": False,
                 "topic": q_topic,
                 "jenjang": q_jenjang,
+                "assessment_type": "Kuis",
                 "total_questions": len(all_q),
                 "questions": all_q,
                 "current_idx": 0,
@@ -1015,7 +1184,7 @@ with tab_quiz:
         benar = qs["score"]
         persen = round((benar / max(1, total_q)) * 100, 1)
 
-        st.success(f"Kuis selesai! Skor kamu: {benar}/{total_q} ({persen}%).")
+        st.success(f"Selesai! Skor kamu: {benar}/{total_q} ({persen}%).")
         st.dataframe(pd.DataFrame(qs["answers_log"]), use_container_width=True)
 
         if profile.get("email_notif"):
@@ -1023,15 +1192,41 @@ with tab_quiz:
 
 
 # =====================================================
-# TAB 2: RUANG PROF
+# TAB 2: PROF AI (DISKUSI & BANTU TUGAS TERGABUNG)
 # =====================================================
 
 with tab_prof:
     st.markdown(
-        "<div class='fq-card'><h4>Ruang Diskusi Bareng Prof</h4>"
-        "<p>Tanya apa saja seputar akuntansi—Prof menjawab langsung sesuai pertanyaanmu, lengkap dengan tabel bila relevan dan sumber rujukan yang bisa diakses.</p></div>",
+        "<div class='fq-card'><h4>Prof AI — Ruang Diskusi & Bantu Tugas</h4>"
+        "<p>Ngobrol santai soal akuntansi atau minta bantuan menyelesaikan tugas lengkap dengan langkah kerja, "
+        "tabel bila diperlukan, dan sumber rujukan yang bisa diakses.</p></div>",
         unsafe_allow_html=True
     )
+
+    with st.expander("Pintasan Bantuan Tugas Cepat (Opsional)"):
+        task_topic_quick = st.selectbox("Pilih Topik Tugas", MATERI_AKUNTANSI, key="prof_task_topic")
+        task_prompt_quick = st.text_area("Tempel soal/kasus tugas yang ingin dibantu Prof AI:", height=90, key="prof_task_text")
+        if st.button("Kirim Tugas ke Prof AI", type="primary"):
+            if task_prompt_quick.strip():
+                composed = f"[Bantu Tugas - {task_topic_quick}]\n{task_prompt_quick.strip()}"
+                st.session_state.prof_messages.append({"role": "user", "content": composed, "table_data": []})
+                with st.spinner("Prof AI sedang menyusun penyelesaian tugas & sumber rujukan..."):
+                    ans_t, tbl_t, _ = ask_prof_gemini(
+                        question=composed,
+                        nickname=profile["nickname"],
+                        jenjang=profile["jenjang"],
+                        bahasa=profile["bahasa"]
+                    )
+                reply_t = ans_t or (
+                    f"Halo {profile['nickname']}, Prof AI belum sempat terhubung ke layanan AI saat ini. "
+                    f"Coba kirim ulang ya.\n\nSumber Rujukan:\n"
+                    f"- Ikatan Akuntan Indonesia (IAI): https://web.iai.id/\n"
+                    f"- IFRS Foundation: https://www.ifrs.org/"
+                )
+                st.session_state.prof_messages.append({"role": "assistant", "content": reply_t, "table_data": tbl_t})
+                record_daily_play()
+                profile["total_xp"] += 15
+                st.rerun()
 
     for msg in st.session_state.prof_messages:
         avatar_icon = "👨‍🏫" if msg["role"] == "assistant" else (
@@ -1042,13 +1237,13 @@ with tab_prof:
             if msg.get("table_data"):
                 st.dataframe(pd.DataFrame(msg["table_data"]), use_container_width=True)
 
-    prof_input = st.chat_input("Ketik pertanyaanmu ke Prof (misal: pembelian itu apa, laporan keuangan daerah, dll.)...")
+    prof_input = st.chat_input("Tanya konsep atau minta bantu tugas ke Prof AI...")
     if prof_input:
         st.session_state.prof_messages.append({"role": "user", "content": prof_input, "table_data": []})
         with st.chat_message("user", avatar=CUTE_AVATARS.get(profile["avatar_name"], "🦊")):
             st.markdown(prof_input)
 
-        with st.spinner("Prof sedang menyiapkan jawaban untuk pertanyaanmu..."):
+        with st.spinner("Prof AI sedang menyiapkan jawaban..."):
             ans_text, tbl_data, err_msg = ask_prof_gemini(
                 question=prof_input,
                 nickname=profile["nickname"],
@@ -1070,7 +1265,7 @@ with tab_prof:
                     st.dataframe(pd.DataFrame(tbl_data), use_container_width=True)
         else:
             fail_msg = (
-                f"Maaf {profile['nickname']}, Prof belum berhasil terhubung ke layanan AI saat ini. "
+                f"Maaf {profile['nickname']}, Prof AI belum berhasil terhubung ke layanan AI saat ini. "
                 f"Coba kirim ulang pertanyaannya beberapa saat lagi ya.\n\n"
                 f"Sumber Rujukan:\n"
                 f"- Ikatan Akuntan Indonesia (IAI): https://web.iai.id/\n"
@@ -1084,15 +1279,264 @@ with tab_prof:
 
 
 # =====================================================
-# TAB 3: MABAR LINTAS PERANGKAT (REAL-TIME SHARED ROOM)
+# TAB 3: DRAF JURNAL & SIKLUS AKUNTANSI
+# =====================================================
+
+with tab_jurnal:
+    st.markdown(
+        "<div class='fq-card'><h4>Input Transaksi, Tinjau Draf Jurnal & Buku Besar</h4>"
+        "<p>Tulis transaksi dengan kalimat biasa (misal: <i>penambahan modal 50.000.000</i>), AI menyusun draf jurnal, "
+        "dan sistem memeriksa keseimbangan Debit = Kredit serta menyusun Jurnal Umum, Buku Besar, Neraca Saldo, dan Laporan Keuangan.</p></div>",
+        unsafe_allow_html=True
+    )
+
+    ls = st.session_state.ledger_state
+
+    col_tx1, col_tx2 = st.columns([3, 1])
+    with col_tx1:
+        tx_sentence = st.text_input(
+            "Kalimat Transaksi",
+            value=ls["draft_keterangan"],
+            placeholder="Contoh: penambahan modal 50.000.000 atau pembelian perlengkapan tunai 17.000.000"
+        )
+    with col_tx2:
+        tx_date_val = st.date_input("Tanggal Transaksi", value=date.fromisoformat(ls["draft_tanggal"]))
+
+    col_btn_j1, col_btn_j2 = st.columns([1.4, 1.2])
+    with col_btn_j1:
+        if st.button("Proses dengan AI", type="primary"):
+            if not tx_sentence.strip():
+                st.warning("Tuliskan kalimat transaksi terlebih dahulu.")
+            else:
+                with st.spinner("Menyusun draf jurnal..."):
+                    ket_bersih, draft_rows = draft_journal_from_sentence(tx_sentence.strip(), tx_date_val.isoformat())
+                    ls["draft_keterangan"] = ket_bersih
+                    ls["draft_tanggal"] = tx_date_val.isoformat()
+                    ls["draft_rows"] = draft_rows
+                st.rerun()
+    with col_btn_j2:
+        if st.button("Isi Contoh Transaksi"):
+            ls["draft_keterangan"] = "penambahan modal 50.000.000"
+            ls["draft_tanggal"] = date.today().isoformat()
+            _, ls["draft_rows"] = draft_journal_from_sentence("penambahan modal 50.000.000", ls["draft_tanggal"])
+            st.rerun()
+
+    if ls["draft_rows"]:
+        st.markdown("### Tinjau Draf Jurnal")
+        st.caption("Periksa Akun, Posisi (debit/kredit), dan Nominal (Rp). Pastikan total Debit = Kredit sebelum diposting.")
+
+        draft_df = pd.DataFrame(ls["draft_rows"])[["Akun", "Posisi", "Nominal"]]
+        edited_draft = st.data_editor(
+            draft_df,
+            num_rows="dynamic",
+            use_container_width=True,
+            column_config={
+                "Akun": st.column_config.TextColumn("Akun", required=True),
+                "Posisi": st.column_config.SelectboxColumn("Posisi", options=["debit", "kredit"], required=True),
+                "Nominal": st.column_config.NumberColumn("Nominal (Rp)", min_value=0.0, step=1000.0, format="%.0f")
+            },
+            key="draft_journal_editor"
+        )
+
+        tot_d = edited_draft[edited_draft["Posisi"] == "debit"]["Nominal"].sum()
+        tot_k = edited_draft[edited_draft["Posisi"] == "kredit"]["Nominal"].sum()
+        balanced = abs(tot_d - tot_k) < 0.01
+
+        c_bal1, c_bal2, c_bal3 = st.columns(3)
+        c_bal1.metric("Total Debit", f"Rp {tot_d:,.0f}")
+        c_bal2.metric("Total Kredit", f"Rp {tot_k:,.0f}")
+        c_bal3.metric("Status Keseimbangan", "Seimbang (Debit = Kredit)" if balanced else "Belum Seimbang")
+
+        if st.button("Posting ke Jurnal Umum", type="primary", disabled=not balanced):
+            for _, row_item in edited_draft.iterrows():
+                acc_name = str(row_item.get("Akun", "")).strip()
+                pos_name = str(row_item.get("Posisi", "debit")).strip().lower()
+                nom_val = float(row_item.get("Nominal", 0.0) or 0.0)
+                if acc_name and nom_val > 0:
+                    ls["posted_entries"].append({
+                        "Tanggal": ls["draft_tanggal"],
+                        "Keterangan": ls["draft_keterangan"],
+                        "Akun": acc_name,
+                        "Posisi": pos_name,
+                        "Nominal": nom_val
+                    })
+            ls["draft_rows"] = []
+            ls["draft_keterangan"] = ""
+            record_daily_play()
+            profile["total_xp"] += 15
+            st.success("Transaksi berhasil diposting ke Jurnal Umum!")
+            st.rerun()
+
+    st.divider()
+    if not ls["posted_entries"]:
+        st.markdown(
+            "<div class='fq-card'><h4>Belum ada data</h4>"
+            "<p>Tulis transaksi dengan kalimat biasa, lalu AI menyusun draf jurnalnya dan menampilkannya di Jurnal Umum, Buku Besar, Neraca Saldo, serta Laporan Keuangan.</p></div>",
+            unsafe_allow_html=True
+        )
+    else:
+        posted_df = pd.DataFrame(ls["posted_entries"])
+        sub_jurnal, sub_bukubesar, sub_neraca, sub_l Laporan = st.tabs([
+            "Jurnal Umum",
+            "Buku Besar",
+            "Neraca Saldo",
+            "Laporan Keuangan"
+        ])
+
+        with sub_jurnal:
+            st.dataframe(posted_df, use_container_width=True)
+
+        with sub_bukubesar:
+            accounts = sorted(posted_df["Akun"].unique())
+            sel_acc = st.selectbox("Pilih Akun Buku Besar", accounts)
+            acc_df = posted_df[posted_df["Akun"] == sel_acc].copy()
+            acc_df["Debit"] = acc_df.apply(lambda r: r["Nominal"] if r["Posisi"] == "debit" else 0.0, axis=1)
+            acc_df["Kredit"] = acc_df.apply(lambda r: r["Nominal"] if r["Posisi"] == "kredit" else 0.0, axis=1)
+            st.dataframe(acc_df[["Tanggal", "Keterangan", "Debit", "Kredit"]], use_container_width=True)
+
+        with sub_neraca:
+            summary_rows = []
+            for acc in sorted(posted_df["Akun"].unique()):
+                d_sum = posted_df[(posted_df["Akun"] == acc) & (posted_df["Posisi"] == "debit")]["Nominal"].sum()
+                k_sum = posted_df[(posted_df["Akun"] == acc) & (posted_df["Posisi"] == "kredit")]["Nominal"].sum()
+                saldo = d_sum - k_sum
+                summary_rows.append({
+                    "Akun": acc,
+                    "Saldo Debit": saldo if saldo > 0 else 0.0,
+                    "Saldo Kredit": abs(saldo) if saldo < 0 else 0.0
+                })
+            st.dataframe(pd.DataFrame(summary_rows), use_container_width=True)
+
+        with sub_l_laporan:
+            pendapatan = 0.0
+            beban = 0.0
+            aset = 0.0
+            liabilitas_ekuitas = 0.0
+            for acc in sorted(posted_df["Akun"].unique()):
+                d_sum = posted_df[(posted_df["Akun"] == acc) & (posted_df["Posisi"] == "debit")]["Nominal"].sum()
+                k_sum = posted_df[(posted_df["Akun"] == acc) & (posted_df["Posisi"] == "kredit")]["Nominal"].sum()
+                cat = ACCOUNT_CATEGORIES.get(acc, "Aset" if d_sum >= k_sum else "Liabilitas")
+                if cat == "Pendapatan":
+                    pendapatan += (k_sum - d_sum)
+                elif cat == "Beban":
+                    beban += (d_sum - k_sum)
+                elif cat == "Aset":
+                    aset += (d_sum - k_sum)
+                else:
+                    liabilitas_ekuitas += (k_sum - d_sum)
+
+            laba_bersih = pendapatan - beban
+            st.dataframe(
+                pd.DataFrame([
+                    {"Pos Laporan": "Total Pendapatan", "Nilai (Rp)": pendapatan},
+                    {"Pos Laporan": "Total Beban", "Nilai (Rp)": beban},
+                    {"Pos Laporan": "Laba / (Rugi) Bersih", "Nilai (Rp)": laba_bersih},
+                    {"Pos Laporan": "Total Aset", "Nilai (Rp)": aset},
+                    {"Pos Laporan": "Total Liabilitas & Ekuitas", "Nilai (Rp)": liabilitas_ekuitas + laba_bersih}
+                ]),
+                use_container_width=True
+            )
+
+
+# =====================================================
+# TAB 4: MODE DOSEN (BUAT SOAL KUIS, ULANGAN & UTS)
+# =====================================================
+
+with tab_dosen:
+    st.markdown(
+        "<div class='fq-card'><h4>Mode Dosen — Pembuat Soal Kuis, Ulangan & UTS</h4>"
+        "<p>Dosen dapat menyusun paket soal Kuis, Ulangan Harian, atau UTS untuk mahasiswa/i lengkap dengan kunci jawaban, "
+        "pembahasan, dan Kode Ujian yang dapat langsung dimainkan di tab Kuis.</p></div>",
+        unsafe_allow_html=True
+    )
+
+    col_d1, col_d2, col_d3, col_d4 = st.columns(4)
+    with col_d1:
+        dosen_type = st.selectbox("Jenis Asesmen", ["Kuis", "Ulangan", "UTS"], key="dosen_type_sel")
+    with col_d2:
+        dosen_topic = st.selectbox("Mata Kuliah / Topik", MATERI_AKUNTANSI, key="dosen_topic_sel")
+    with col_d3:
+        dosen_diff = st.selectbox("Tingkat Kesulitan", ["Dasar", "Menengah", "Lanjutan / Analisis"], key="dosen_diff_sel")
+    with col_d4:
+        dosen_count = st.number_input("Jumlah Soal", min_value=3, max_value=50, value=10, step=1, key="dosen_count_sel")
+
+    col_d5, col_d6 = st.columns([2, 1])
+    with col_d5:
+        dosen_title = st.text_input("Judul Paket Soal / Ujian", value=f"{dosen_type} - {MATERI_AKUNTANSI[0]}")
+    with col_d6:
+        dosen_code_inp = st.text_input("Kode Ujian", value=f"DOSEN-{random.randint(100, 999)}")
+
+    if st.button("Generate Paket Soal untuk Mahasiswa/i", type="primary"):
+        clean_exam_code = "".join(c for c in dosen_code_inp.strip().upper() if c.isalnum() or c in ("-", "_")) or "DOSEN-101"
+        with st.spinner(f"Menyusun {int(dosen_count)} soal {dosen_type} ({dosen_diff})..."):
+            generated_items = []
+            rem = int(dosen_count)
+            b_idx = 0
+            while rem > 0:
+                tk = min(10, rem)
+                generated_items.extend(generate_quiz_batch(
+                    topic=dosen_topic,
+                    jenjang="Mahasiswa/i",
+                    bahasa=profile["bahasa"],
+                    count=tk,
+                    seed_offset=b_idx * 10 + sum(ord(x) for x in clean_exam_code),
+                    assessment_type=dosen_type,
+                    difficulty=dosen_diff
+                ))
+                rem -= tk
+                b_idx += 1
+
+            pkg = {
+                "code": clean_exam_code,
+                "title": dosen_title.strip() or f"{dosen_type} - {dosen_topic}",
+                "assessment_type": dosen_type,
+                "topic": dosen_topic,
+                "difficulty": dosen_diff,
+                "created_by": profile["nickname"],
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "questions": generated_items
+            }
+            SHARED_EXAMS[clean_exam_code] = pkg
+            st.session_state.dosen_last_package = pkg
+            record_daily_play()
+            st.success(f"Paket {dosen_type} dengan kode '{clean_exam_code}' berhasil dibuat dan siap dipakai mahasiswa/i!")
+            st.rerun()
+
+    active_pkg = st.session_state.dosen_last_package
+    if active_pkg:
+        st.markdown(
+            f"<div class='fq-card'><h4>Paket Tersimpan: {active_pkg['title']} (Kode: {active_pkg['code']})</h4>"
+            f"<p>Jenis: {active_pkg['assessment_type']} • Kesulitan: {active_pkg['difficulty']} • Jumlah: {len(active_pkg['questions'])} Soal</p></div>",
+            unsafe_allow_html=True
+        )
+
+        letters = ["A", "B", "C", "D"]
+        key_rows = []
+        for i_q, item_q in enumerate(active_pkg["questions"], start=1):
+            corr_i = item_q["correct_index"]
+            key_rows.append({
+                "No": i_q,
+                "Soal": item_q["question"],
+                "Opsi A": item_q["options"][0],
+                "Opsi B": item_q["options"][1],
+                "Opsi C": item_q["options"][2],
+                "Opsi D": item_q["options"][3],
+                "Kunci Jawaban": f"{letters[corr_i]}. {item_q['options'][corr_i]}",
+                "Pembahasan": item_q["explanation"]
+            })
+        st.dataframe(pd.DataFrame(key_rows), use_container_width=True)
+
+
+# =====================================================
+# TAB 5: MABAR LINTAS PERANGKAT
 # =====================================================
 
 with tab_mabar:
     st.markdown(
         "<div class='fq-card'><h4>Mabar Lintas Perangkat (HP / Laptop Berbeda)</h4>"
-        "<p>1) Host membuat Room lalu membagikan Kode Room / Tautan Undangan ke teman. "
-        "2) Teman membuka aplikasi ini di HP/laptop lain, memasukkan Kode Room yang sama, lalu klik Gabung Room. "
-        "3) Soal yang muncul sama persis dan skor setiap perangkat langsung masuk ke papan peringkat bersama!</p></div>",
+        "<p>1) Host membuat Room lalu membagikan Kode Room ke teman. "
+        "2) Teman membuka aplikasi di HP/laptop lain, memasukkan Kode Room yang sama, lalu klik Gabung Room. "
+        "3) Soal yang muncul sama persis dan skor setiap perangkat langsung masuk ke papan peringkat bersama.</p></div>",
         unsafe_allow_html=True
     )
 
@@ -1190,7 +1634,6 @@ with tab_mabar:
             for r_code, r_data in list(SHARED_ROOMS.items())[-5:]:
                 st.write(f"• Kode: {r_code} — Topik: {r_data['topic']} ({len(r_data['players'])} pemain)")
 
-    # TAMPILAN ARENA JIKA SUDAH BERADA DI DALAM ROOM AKTIF
     active_code = mc.get("active_room", "")
     if active_code and active_code in SHARED_ROOMS:
         room_data = SHARED_ROOMS[active_code]
@@ -1208,7 +1651,7 @@ with tab_mabar:
         with col_bar1:
             st.success(
                 f"Terhubung di Room {active_code} | Topik: {room_data['topic']} | "
-                f"Bagikan kode '{active_code}' atau tautan dengan akhiran ?room={active_code} ke HP/laptop teman!"
+                f"Bagikan kode '{active_code}' atau parameter ?room={active_code} ke HP/laptop teman!"
             )
         with col_bar2:
             if st.button("🔄 Refresh Skor Teman"):
@@ -1271,7 +1714,7 @@ with tab_mabar:
                 mc["round_start_ts"] = datetime.now().timestamp()
                 st.rerun()
         else:
-            st.success(f"Kamu telah menyelesaikan seluruh soal di Room {active_code}! Klik 'Refresh Skor Teman' untuk melihat skor terbaru temanmu.")
+            st.success(f"Kamu telah menyelesaikan seluruh soal di Room {active_code}! Klik 'Refresh Skor Teman' untuk melihat skor terbaru.")
 
         st.markdown("#### 🏆 Papan Peringkat Live Room")
         live_rows = []
@@ -1293,7 +1736,7 @@ with tab_mabar:
 
 
 # =====================================================
-# TAB 4: BAHASA INGGRIS AKUNTANSI
+# TAB 6: BAHASA INGGRIS AKUNTANSI
 # =====================================================
 
 with tab_english:
@@ -1337,49 +1780,7 @@ with tab_english:
 
 
 # =====================================================
-# TAB 5: BANTU TUGAS & SUMBER TERPERCAYA
-# =====================================================
-
-with tab_tugas:
-    st.markdown(
-        "<div class='fq-card'><h4>Bantu Tugas & Sumber Rujukan Terpercaya</h4>"
-        "<p>Tuliskan soal atau kasus tugasmu—jawaban disusun runtut, memakai tabel bila diperlukan, dan menyertakan sumber rujukan yang bisa diakses.</p></div>",
-        unsafe_allow_html=True
-    )
-
-    task_topic = st.selectbox("Bidang Materi", MATERI_AKUNTANSI, key="task_topic_sel")
-    task_question = st.text_area("Tuliskan soal atau kasus tugas:", height=120)
-
-    if st.button("Bantu Selesaikan Tugas", type="primary"):
-        if not task_question.strip():
-            st.warning("Silakan tulis soal atau kasus tugas terlebih dahulu.")
-        else:
-            with st.spinner("Menyusun langkah penyelesaian & sumber rujukan..."):
-                ans_task, tbl_task, _ = ask_prof_gemini(
-                    question=f"[{task_topic}] Bantu selesaikan tugas berikut secara runtut beserta tabel jika relevan dan sumber rujukan resmi:\n{task_question}",
-                    nickname=profile["nickname"],
-                    jenjang=profile["jenjang"],
-                    bahasa=profile["bahasa"]
-                )
-            st.session_state.task_history.insert(0, {
-                "Topik": task_topic,
-                "Tugas": task_question,
-                "Jawaban": ans_task or "Belum dapat terhubung ke layanan AI saat ini. Silakan coba lagi sebentar lagi.",
-                "Tabel": tbl_task
-            })
-            record_daily_play()
-            profile["total_xp"] += 15
-            st.rerun()
-
-    for item in st.session_state.task_history:
-        st.markdown(f"<div class='fq-card'><h4>{item['Topik']}</h4><p>{item['Tugas']}</p></div>", unsafe_allow_html=True)
-        st.markdown(item["Jawaban"])
-        if item.get("Tabel"):
-            st.dataframe(pd.DataFrame(item["Tabel"]), use_container_width=True)
-
-
-# =====================================================
-# TAB 6: MATERI BACAAN LENGKAP & VARIANS
+# TAB 7: MATERI BACAAN LENGKAP & VARIANS
 # =====================================================
 
 with tab_materi:
