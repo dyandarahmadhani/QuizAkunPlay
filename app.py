@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 # =====================================================
 
 st.set_page_config(
-    page_title="FinQuest AI — Ruang Akuntansi, Kuis, Siklus Jurnal & Dosen",
+    page_title="FinQuest AI — Ruang Akuntansi, Kuis, Jurnal, Dosen & APBD",
     page_icon="🔥",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -44,22 +44,26 @@ if not GEMINI_API_KEY:
     st.stop()
 
 # =====================================================
-# 3. INITIALIZE GEMINI CLIENT & SHARED MULTIPLAYER STORE
+# 3. INITIALIZE GEMINI CLIENT & SHARED SERVER STORE
 # =====================================================
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 
 @st.cache_resource
-def get_shared_mabar_rooms() -> dict:
-    """Penyimpanan bersama di memori server untuk Mabar lintas perangkat dan paket soal dosen."""
+def get_shared_server_store() -> dict:
+    """
+    Penyimpanan bersama di memori server agar:
+    1) Pemain dari perangkat berbeda (HP/Laptop lain) di room yang sama melihat soal & skor bersama.
+    2) Paket soal Kuis, Ulangan, dan UTS buatan Dosen dapat diakses mahasiswa/i.
+    """
     return {
         "rooms": {},
         "dosen_exams": {}
     }
 
 
-SHARED_STORE = get_shared_mabar_rooms()
+SHARED_STORE = get_shared_server_store()
 SHARED_ROOMS = SHARED_STORE["rooms"]
 SHARED_EXAMS = SHARED_STORE["dosen_exams"]
 
@@ -414,7 +418,6 @@ def pick_relevant_sources(query_text: str) -> list[dict]:
 
 
 def ask_prof_gemini(question: str, nickname: str, jenjang: str, bahasa: str) -> tuple[str, list[dict], str | None]:
-    """Menjawab pertanyaan, membantu tugas, dan menyertakan sumber terpercaya + tabel bila relevan."""
     prompt = f"""
 Kamu adalah "Prof", mentor akuntansi yang ramah, seru, jelas, dan penjelasannya sangat mudah dipahami untuk jenjang "{jenjang}".
 Sapa pengguna dengan nama panggilan "{nickname}" secara santai dan akrab.
@@ -579,7 +582,6 @@ Seed variasi: {seed_offset}-{random.randint(1000, 9999)}
 
 
 def parse_amount_from_text(text: str) -> float:
-    """Mengekstrak nominal angka dari kalimat transaksi biasa (misal: 50.000.000 atau 50jt)."""
     cleaned_digits = "".join(ch if ch.isdigit() else " " for ch in (text or ""))
     tokens = [t for t in cleaned_digits.split() if t.isdigit()]
     if tokens:
@@ -604,7 +606,6 @@ def parse_amount_from_text(text: str) -> float:
 
 
 def draft_journal_from_sentence(sentence: str, tx_date: str) -> tuple[str, list[dict]]:
-    """Menyusun draf jurnal (Akun, Posisi, Nominal) dari kalimat transaksi biasa."""
     nominal = parse_amount_from_text(sentence)
     s = (sentence or "").lower()
 
@@ -654,7 +655,6 @@ Kembalikan HANYA JSON valid:
         except Exception:
             continue
 
-    # Aturan heuristik lokal jika AI sedang tidak terjangkau
     if "modal" in s:
         acc_d, acc_k = "Kas", "Modal Pemilik"
     elif "perlengkapan" in s and ("kredit" in s or "utang" in s):
@@ -679,6 +679,78 @@ Kembalikan HANYA JSON valid:
         {"Tanggal": tx_date, "Keterangan": sentence.strip(), "Akun": acc_k, "Posisi": "kredit", "Nominal": nominal}
     ]
     return sentence.strip(), rows
+
+
+def load_uploaded_budget_table(uploaded_file) -> pd.DataFrame:
+    name = uploaded_file.name.lower()
+    if name.endswith(".csv"):
+        try:
+            return pd.read_csv(uploaded_file, sep=None, engine="python")
+        except Exception:
+            uploaded_file.seek(0)
+            return pd.read_csv(uploaded_file)
+    return pd.read_excel(uploaded_file)
+
+
+def clean_rupiah_series(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce").fillna(0.0)
+
+    def _parse_num(val):
+        if pd.isna(val):
+            return 0.0
+        s = str(val).strip()
+        if not s:
+            return 0.0
+        s = s.replace("Rp", "").replace("rp", "").replace(" ", "")
+        if "," in s and "." in s:
+            if s.rfind(",") > s.rfind("."):
+                s = s.replace(".", "").replace(",", ".")
+            else:
+                s = s.replace(",", "")
+        elif "," in s:
+            parts = s.split(",")
+            if len(parts[-1]) == 2 and len(parts) == 2:
+                s = s.replace(",", ".")
+            else:
+                s = s.replace(",", "")
+        elif "." in s:
+            parts = s.split(".")
+            if all(len(p) == 3 for p in parts[1:]):
+                s = s.replace(".", "")
+        try:
+            return float(s)
+        except ValueError:
+            return 0.0
+
+    return series.apply(_parse_num)
+
+
+def ask_budget_ai(prompt_text: str, summary_context: str, bahasa: str) -> str:
+    full_prompt = f"""
+Kamu adalah analis keuangan publik dan akuntansi pemerintahan yang teliti, praktis, dan komunikatif.
+Gunakan bahasa "{bahasa}".
+
+Ringkasan Data Anggaran / APBD yang Sedang Dianalisis:
+{summary_context}
+
+Permintaan / Pertanyaan Pengguna:
+{prompt_text}
+
+Aturan:
+1. Jawab berdasarkan data ringkasan dan konteks di atas secara jelas dan terstruktur.
+2. Berikan poin evaluasi, risiko/temuan realisasi (tinggi vs rendah), serta rekomendasi tindak lanjut yang aplikatif.
+3. Jangan gunakan tanda ** atau # di awal judul.
+"""
+    for model_id in resolve_active_gemini_models():
+        try:
+            resp = client.models.generate_content(model=model_id, contents=full_prompt)
+            txt = (resp.text or "").strip()
+            if txt:
+                return clean_ai_text(txt)
+        except Exception:
+            continue
+    return "Maaf, layanan analisis AI belum dapat dihubungi saat ini. Silakan coba beberapa saat lagi."
 
 
 # =====================================================
@@ -786,7 +858,7 @@ st.markdown(
     .block-container {{
         padding-top: 1.5rem !important;
         padding-bottom: 3rem !important;
-        max-width: 1240px;
+        max-width: 1260px;
     }}
 
     .fq-hero {{
@@ -1024,8 +1096,8 @@ flame_text = f"🔥 Api {profile['streak_days']} Hari" if profile["flame_alive"]
 st.markdown(
     f"""
     <div class='fq-hero'>
-        <h1>FinQuest AI — Accounting Quiz, Prof & Journal Hub</h1>
-        <p>Kuis 1–100 soal, diskusi & bantu tugas bareng Prof AI, siklus jurnal otomatis, mabar lintas perangkat, dan mode Dosen.</p>
+        <h1>FinQuest AI — Accounting Studio, Quiz & APBD Hub</h1>
+        <p>Kuis 1–100 soal, Prof AI (diskusi & bantu tugas), siklus jurnal, mode Dosen, mabar lintas perangkat, dan analisis APBD fleksibel.</p>
         <div class='fq-pills'>
             <span class='fq-pill'>👤 {profile['nickname']}</span>
             <span class='fq-pill'>🎓 {profile['jenjang']}</span>
@@ -1040,17 +1112,18 @@ st.markdown(
 
 
 # =====================================================
-# 10. MAIN NAVIGATION TABS (BANTU TUGAS DIGABUNG KE PROF AI)
+# 10. MAIN NAVIGATION TABS
 # =====================================================
 
-tab_quiz, tab_prof, tab_jurnal, tab_dosen, tab_mabar, tab_english, tab_materi = st.tabs([
+tab_quiz, tab_prof, tab_jurnal, tab_dosen, tab_mabar, tab_apbd, tab_english, tab_materi = st.tabs([
     "🎯 Kuis (1–100 Soal)",
     "👨‍🏫 Prof AI (Diskusi & Bantu Tugas)",
     "🧾 Draf Jurnal & Siklus",
     "🎓 Mode Dosen (Kuis, Ulangan & UTS)",
     "🤝 Mabar Lintas Perangkat",
+    "📊 Analisis APBD & Anggaran",
     "🌐 English Akuntansi",
-    "📖 Materi & Varians"
+    "📖 Materi Bacaan"
 ])
 
 
@@ -1376,7 +1449,7 @@ with tab_jurnal:
         )
     else:
         posted_df = pd.DataFrame(ls["posted_entries"])
-        sub_jurnal, sub_bukubesar, sub_neraca, sub_l Laporan = st.tabs([
+        sub_jurnal, sub_bukubesar, sub_neraca, sub_laporan = st.tabs([
             "Jurnal Umum",
             "Buku Besar",
             "Neraca Saldo",
@@ -1407,7 +1480,7 @@ with tab_jurnal:
                 })
             st.dataframe(pd.DataFrame(summary_rows), use_container_width=True)
 
-        with sub_l_laporan:
+        with sub_laporan:
             pendapatan = 0.0
             beban = 0.0
             aset = 0.0
@@ -1446,7 +1519,7 @@ with tab_dosen:
     st.markdown(
         "<div class='fq-card'><h4>Mode Dosen — Pembuat Soal Kuis, Ulangan & UTS</h4>"
         "<p>Dosen dapat menyusun paket soal Kuis, Ulangan Harian, atau UTS untuk mahasiswa/i lengkap dengan kunci jawaban, "
-        "pembahasan, dan Kode Ujian yang dapat langsung dimainkan di tab Kuis.</p></div>",
+        "pembahasan, dan Kode Ujian yang dapat langsung dimuat di tab Kuis.</p></div>",
         unsafe_allow_html=True
     )
 
@@ -1736,7 +1809,217 @@ with tab_mabar:
 
 
 # =====================================================
-# TAB 6: BAHASA INGGRIS AKUNTANSI
+# TAB 6: ANALISIS APBD & ANGGARAN FLEKSIBEL
+# =====================================================
+
+with tab_apbd:
+    st.markdown(
+        "<div class='fq-card'><h4>Analisis APBD & Anggaran Fleksibel (Excel / CSV)</h4>"
+        "<p>Unggah file anggaran atau APBD apa saja (.xlsx, .xls, .csv), sesuaikan nama kolomnya, filter tahun, wilayah, "
+        "atau jenis pos (Pendapatan, Belanja, Pembiayaan), lalu lihat total anggaran & realisasi, selisih/sisa anggaran, "
+        "persentase realisasi, pos tertinggi/terendah, grafik perbandingan, analisis Gemini AI, dan tanya jawab AI.</p></div>",
+        unsafe_allow_html=True
+    )
+
+    apbd_file = st.file_uploader(
+        "1. Unggah file data anggaran / APBD (.xlsx, .xls, atau .csv)",
+        type=["xlsx", "xls", "csv"],
+        key="apbd_flex_uploader"
+    )
+
+    if apbd_file is not None:
+        try:
+            raw_df = load_uploaded_budget_table(apbd_file)
+            raw_df = raw_df.dropna(how="all").copy()
+            if raw_df.empty:
+                st.warning("File yang diunggah kosong.")
+            else:
+                cols = list(raw_df.columns)
+                st.markdown("#### 2. Pemetaan Kolom Fleksibel")
+                c_map1, c_map2, c_map3 = st.columns(3)
+
+                def _guess_idx(keywords: list[str], default: int = 0) -> int:
+                    for idx, col_name in enumerate(cols):
+                        low = str(col_name).lower()
+                        if any(k in low for k in keywords):
+                            return idx
+                    return min(default, max(0, len(cols) - 1))
+
+                with c_map1:
+                    col_kategori = st.selectbox(
+                        "Kolom Program / Kategori / Uraian",
+                        cols,
+                        index=_guess_idx(["kategori", "program", "uraian", "kegiatan", "akun", "category", "pos"]),
+                        key="map_kat"
+                    )
+                with c_map2:
+                    col_anggaran = st.selectbox(
+                        "Kolom Anggaran / Pagu / Budget",
+                        cols,
+                        index=_guess_idx(["anggaran", "pagu", "budget", "rencana", "alokasi"], 0),
+                        key="map_ang"
+                    )
+                with c_map3:
+                    col_realisasi = st.selectbox(
+                        "Kolom Realisasi / Aktual / Actual",
+                        cols,
+                        index=_guess_idx(["realisasi", "aktual", "actual", "serapan", "terealisasi"], min(1, len(cols) - 1)),
+                        key="map_real"
+                    )
+
+                c_map4, c_map5, c_map6 = st.columns(3)
+                none_choice = ["(Tidak ada / Semua data)"]
+                with c_map4:
+                    col_wilayah = st.selectbox(
+                        "Kolom Pemda / Wilayah (Opsional)",
+                        none_choice + cols,
+                        index=0,
+                        key="map_wil"
+                    )
+                with c_map5:
+                    col_tahun = st.selectbox(
+                        "Kolom Tahun Anggaran (Opsional)",
+                        none_choice + cols,
+                        index=0,
+                        key="map_thn"
+                    )
+                with c_map6:
+                    col_jenis = st.selectbox(
+                        "Kolom Jenis (Pendapatan/Belanja/Pembiayaan - Opsional)",
+                        none_choice + cols,
+                        index=0,
+                        key="map_jns"
+                    )
+
+                work_df = raw_df.copy()
+
+                if col_wilayah != "(Tidak ada / Semua data)":
+                    wil_opts = ["Semua Wilayah"] + sorted(work_df[col_wilayah].dropna().astype(str).unique().tolist())
+                    sel_wil = st.selectbox("Pilih Pemerintah Daerah / Wilayah", wil_opts, key="flt_wil")
+                    if sel_wil != "Semua Wilayah":
+                        work_df = work_df[work_df[col_wilayah].astype(str) == sel_wil]
+
+                if col_tahun != "(Tidak ada / Semua data)":
+                    thn_opts = ["Semua Tahun"] + sorted(work_df[col_tahun].dropna().astype(str).unique().tolist())
+                    sel_thn = st.selectbox("Pilih Tahun Anggaran", thn_opts, key="flt_thn")
+                    if sel_thn != "Semua Tahun":
+                        work_df = work_df[work_df[col_tahun].astype(str) == sel_thn]
+
+                if col_jenis != "(Tidak ada / Semua data)":
+                    jns_opts = ["Semua Jenis"] + sorted(work_df[col_jenis].dropna().astype(str).unique().tolist())
+                    sel_jns = st.selectbox("Pilih Jenis Pos Anggaran", jns_opts, key="flt_jns")
+                    if sel_jns != "Semua Jenis":
+                        work_df = work_df[work_df[col_jenis].astype(str) == sel_jns]
+
+                work_df["_anggaran"] = clean_rupiah_series(work_df[col_anggaran])
+                work_df["_realisasi"] = clean_rupiah_series(work_df[col_realisasi])
+                work_df["_selisih_sisa"] = work_df["_anggaran"] - work_df["_realisasi"]
+
+                total_ang = float(work_df["_anggaran"].sum())
+                total_real = float(work_df["_realisasi"].sum())
+                total_sisa = float(work_df["_selisih_sisa"].sum())
+                pct_total = (total_real / total_ang * 100.0) if total_ang != 0 else 0.0
+
+                st.markdown("#### 3. Ringkasan Anggaran & Realisasi")
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Total Anggaran", f"Rp {total_ang:,.0f}")
+                m2.metric("Total Realisasi", f"Rp {total_real:,.0f}")
+                m3.metric("Selisih / Sisa Anggaran", f"Rp {total_sisa:,.0f}")
+                m4.metric("Persentase Realisasi", f"{pct_total:.2f}%")
+
+                grouped_df = (
+                    work_df.groupby(col_kategori, as_index=False)[["_anggaran", "_realisasi", "_selisih_sisa"]]
+                    .sum()
+                )
+                grouped_df["Persentase Realisasi (%)"] = grouped_df.apply(
+                    lambda r: round((r["_realisasi"] / r["_anggaran"] * 100.0), 2) if r["_anggaran"] != 0 else 0.0,
+                    axis=1
+                )
+                grouped_df = grouped_df.rename(columns={
+                    "_anggaran": "Anggaran",
+                    "_realisasi": "Realisasi",
+                    "_selisih_sisa": "Selisih / Sisa Anggaran"
+                })
+
+                st.dataframe(grouped_df, use_container_width=True)
+
+                st.markdown("#### 4. Identifikasi Realisasi Tertinggi & Terendah")
+                valid_pct = grouped_df[grouped_df["Anggaran"] > 0].copy()
+                if not valid_pct.empty:
+                    top_df = valid_pct.sort_values(by="Persentase Realisasi (%)", ascending=False).head(3)
+                    low_df = valid_pct.sort_values(by="Persentase Realisasi (%)", ascending=True).head(3)
+
+                    c_hi, c_lo = st.columns(2)
+                    with c_hi:
+                        st.markdown("**Realisasi Tertinggi**")
+                        st.dataframe(top_df[[col_kategori, "Anggaran", "Realisasi", "Persentase Realisasi (%)"]], use_container_width=True)
+                    with c_lo:
+                        st.markdown("**Realisasi Terendah**")
+                        st.dataframe(low_df[[col_kategori, "Anggaran", "Realisasi", "Persentase Realisasi (%)"]], use_container_width=True)
+
+                st.markdown("#### 5. Grafik Perbandingan Anggaran & Realisasi")
+                chart_df = grouped_df.melt(
+                    id_vars=[col_kategori],
+                    value_vars=["Anggaran", "Realisasi"],
+                    var_name="Jenis Nilai",
+                    value_name="Jumlah"
+                )
+                fig_apbd = px.bar(
+                    chart_df,
+                    x=col_kategori,
+                    y="Jumlah",
+                    color="Jenis Nilai",
+                    barmode="group",
+                    title="Perbandingan Anggaran vs. Realisasi per Kategori"
+                )
+                st.plotly_chart(fig_apbd, use_container_width=True)
+
+                top_txt = ", ".join([f"{r[col_kategori]} ({r['Persentase Realisasi (%)']}%)" for _, r in valid_pct.sort_values(by="Persentase Realisasi (%)", ascending=False).head(3).iterrows()]) if not valid_pct.empty else "-"
+                low_txt = ", ".join([f"{r[col_kategori]} ({r['Persentase Realisasi (%)']}%)" for _, r in valid_pct.sort_values(by="Persentase Realisasi (%)", ascending=True).head(3).iterrows()]) if not valid_pct.empty else "-"
+                summary_ctx = (
+                    f"Nama file: {apbd_file.name}, Jumlah baris: {len(work_df)}, "
+                    f"Total Anggaran: Rp {total_ang:,.0f}, Total Realisasi: Rp {total_real:,.0f}, "
+                    f"Selisih/Sisa Anggaran: Rp {total_sisa:,.0f}, Persentase Realisasi: {pct_total:.2f}%, "
+                    f"Realisasi Tertinggi: {top_txt}, Realisasi Terendah: {low_txt}."
+                )
+
+                st.markdown("#### 6. Analisis & Rekomendasi Gemini AI")
+                if st.button("Buat Analisis & Rekomendasi AI", type="primary", key="btn_apbd_ai_rec"):
+                    with st.spinner("Menyusun analisis dan rekomendasi berbasis data..."):
+                        ai_rec = ask_budget_ai(
+                            prompt_text="Buatkan analisis menyeluruh atas capaian anggaran, realisasi, sisa anggaran, pos tertinggi/terendah, potensi kendala, dan rekomendasi perbaikan.",
+                            summary_context=summary_ctx,
+                            bahasa=profile["bahasa"]
+                        )
+                    st.session_state["apbd_last_rec"] = ai_rec
+
+                if st.session_state.get("apbd_last_rec"):
+                    st.markdown(st.session_state["apbd_last_rec"])
+
+                st.markdown("#### 7. Tanya Jawab AI tentang Data yang Diunggah")
+                qa_question = st.text_input(
+                    "Ajukan pertanyaan spesifik tentang data anggaran/APBD ini:",
+                    placeholder="Contoh: Pos mana yang paling perlu dipercepat serapannya dan apa alasannya?",
+                    key="apbd_qa_input"
+                )
+                if st.button("Tanya AI Soal Data Ini", key="btn_apbd_qa"):
+                    if qa_question.strip():
+                        with st.spinner("Menjawab berdasarkan data yang diunggah..."):
+                            qa_ans = ask_budget_ai(
+                                prompt_text=qa_question.strip(),
+                                summary_context=summary_ctx,
+                                bahasa=profile["bahasa"]
+                            )
+                        st.markdown(qa_ans)
+                    else:
+                        st.warning("Tuliskan pertanyaan terlebih dahulu.")
+
+        except Exception as e:
+            st.error(f"Gagal memproses file: {str(e)}")
+
+
+# =====================================================
+# TAB 7: BAHASA INGGRIS AKUNTANSI
 # =====================================================
 
 with tab_english:
@@ -1780,12 +2063,12 @@ with tab_english:
 
 
 # =====================================================
-# TAB 7: MATERI BACAAN LENGKAP & VARIANS
+# TAB 8: MATERI BACAAN LENGKAP
 # =====================================================
 
 with tab_materi:
     st.markdown(
-        "<div class='fq-card'><h4>Ruang Baca Materi Akuntansi & Analisis Varians</h4>"
+        "<div class='fq-card'><h4>Ruang Baca Materi Akuntansi</h4>"
         "<p>Baca seluruh materi akuntansi langsung di dalam aplikasi—termasuk Analisis Laporan Keuangan, Laporan Keuangan Daerah, "
         "Laporan Keuangan Desa, dan berbagai jenis Laporan Keuangan lainnya.</p></div>",
         unsafe_allow_html=True
@@ -1847,36 +2130,3 @@ with tab_materi:
             for i, m_name in enumerate(MATERI_AKUNTANSI)
         ])
         st.dataframe(katalog_df, use_container_width=True)
-
-    st.divider()
-    st.subheader("Analisis Budget vs. Actuals (.xlsx)")
-    st.write("Unggah file Excel dengan kolom Category, Budget, dan Actual untuk melihat tabel selisih dan grafik.")
-    uploaded_file = st.file_uploader("Unggah file Excel (.xlsx)", type=["xlsx"], key="budget_excel_uploader")
-
-    if uploaded_file:
-        try:
-            df = pd.read_excel(uploaded_file)
-            required_columns = ["Category", "Budget", "Actual"]
-            if not all(col in df.columns for col in required_columns):
-                st.error("File harus memiliki kolom Category, Budget, dan Actual.")
-            else:
-                df["Budget"] = pd.to_numeric(df["Budget"], errors="coerce")
-                df["Actual"] = pd.to_numeric(df["Actual"], errors="coerce")
-                if df[["Budget", "Actual"]].isna().any().any():
-                    st.error("Kolom Budget dan Actual harus berupa angka valid.")
-                else:
-                    df["Variance"] = df["Actual"] - df["Budget"]
-                    df["Variance %"] = (df["Variance"] / df["Budget"].replace(0, float("nan"))) * 100
-                    st.dataframe(df, use_container_width=True)
-
-                    fig_bar = px.bar(
-                        df,
-                        x="Category",
-                        y="Variance",
-                        color="Variance",
-                        title="Variance per Kategori",
-                        text_auto=".2s"
-                    )
-                    st.plotly_chart(fig_bar, use_container_width=True)
-        except Exception as e:
-            st.error(f"Gagal memproses file: {str(e)}")
