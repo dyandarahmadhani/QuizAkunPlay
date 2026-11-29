@@ -2,6 +2,7 @@ import os
 import json
 import time
 import random
+from pathlib import Path
 from urllib.parse import quote
 from datetime import datetime, date
 
@@ -26,44 +27,69 @@ st.set_page_config(
 # 2. LOAD GEMINI API KEY
 # =====================================================
 
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
 load_dotenv()
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+raw_key = os.getenv("GEMINI_API_KEY", "")
 
 try:
     if "GEMINI_API_KEY" in st.secrets:
-        GEMINI_API_KEY = st.secrets["GEMINI_API_KEY"]
+        raw_key = st.secrets["GEMINI_API_KEY"]
 except Exception:
     pass
 
+GEMINI_API_KEY = str(raw_key or "").strip().strip('"').strip("'")
+
 if not GEMINI_API_KEY:
     st.error(
-        "Gemini API Key belum ditemukan! "
-        "Silakan isi GEMINI_API_KEY di file .env atau Streamlit Secrets."
+        "GEMINI_API_KEY belum terdeteksi! Tambahkan GEMINI_API_KEY pada file `.env` "
+        "di folder proyek atau pada Streamlit Secrets."
     )
     st.stop()
 
 # =====================================================
-# 3. INITIALIZE GEMINI CLIENT & SHARED SERVER STORE
+# 3. INITIALIZE GEMINI CLIENT & PERSISTENT SHARED STORE
 # =====================================================
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+SHARED_FILE_PATH = BASE_DIR / ".finquest_shared_store.json"
 
 
-@st.cache_resource
-def get_shared_server_store() -> dict:
-    """
-    Penyimpanan bersama di memori server agar:
-    1) Pemain dari perangkat berbeda (HP/Laptop lain) di room yang sama melihat soal & skor bersama.
-    2) Paket soal Kuis, Ulangan, dan UTS buatan Dosen dapat diakses mahasiswa/i.
-    """
-    return {
-        "rooms": {},
-        "dosen_exams": {}
-    }
+def _default_store() -> dict:
+    return {"rooms": {}, "dosen_exams": {}}
 
 
-SHARED_STORE = get_shared_server_store()
+def load_shared_store() -> dict:
+    """Membaca data Room Mabar dan Paket Soal + Hasil Peserta Dosen dari file bersama."""
+    if not SHARED_FILE_PATH.exists():
+        return _default_store()
+    try:
+        content = SHARED_FILE_PATH.read_text(encoding="utf-8")
+        data = json.loads(content)
+        if not isinstance(data, dict):
+            return _default_store()
+        data.setdefault("rooms", {})
+        data.setdefault("dosen_exams", {})
+        for _, ex_val in data["dosen_exams"].items():
+            ex_val.setdefault("submissions", [])
+            ex_val.setdefault("time_per_question", 60)
+        return data
+    except Exception:
+        return _default_store()
+
+
+def save_shared_store(data: dict) -> None:
+    """Menyimpan data Room Mabar dan Paket Soal + Hasil Peserta Dosen secara aman ke file bersama."""
+    try:
+        tmp_path = SHARED_FILE_PATH.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, SHARED_FILE_PATH)
+    except Exception:
+        pass
+
+
+SHARED_STORE = load_shared_store()
 SHARED_ROOMS = SHARED_STORE["rooms"]
 SHARED_EXAMS = SHARED_STORE["dosen_exams"]
 
@@ -301,7 +327,6 @@ ENGLISH_TERMS_BANK = [
 # =====================================================
 
 def clean_ai_text(text: str) -> str:
-    """Membersihkan tanda ** dan # di awal baris agar teks rapi tanpa merusak tabel Markdown."""
     if not text:
         return ""
     lines = []
@@ -797,21 +822,24 @@ if "quiz_state" not in st.session_state:
     st.session_state.quiz_state = {
         "active": False,
         "finished": False,
+        "exam_code": None,
         "topic": MATERI_AKUNTANSI[0],
         "jenjang": "Mahasiswa/i",
         "assessment_type": "Kuis",
+        "time_per_question": 60,
         "total_questions": 10,
         "questions": [],
         "current_idx": 0,
         "score": 0,
         "answers_log": [],
-        "q_start_ts": None
+        "q_start_ts": None,
+        "submitted_to_dosen": False
     }
 
 if "mabar_client" not in st.session_state:
-    qp_room = st.query_params.get("room", "")
+    qp_room = str(st.query_params.get("room", "")).strip().upper()
     st.session_state.mabar_client = {
-        "active_room": str(qp_room).strip().upper(),
+        "active_room": qp_room,
         "q_index": 0,
         "round_start_ts": None,
         "history": []
@@ -824,6 +852,9 @@ if "ledger_state" not in st.session_state:
         "draft_rows": [],
         "posted_entries": []
     }
+
+if "dosen_draft_questions" not in st.session_state:
+    st.session_state.dosen_draft_questions = []
 
 if "dosen_last_package" not in st.session_state:
     st.session_state.dosen_last_package = None
@@ -1119,7 +1150,7 @@ tab_quiz, tab_prof, tab_jurnal, tab_dosen, tab_mabar, tab_apbd, tab_english, tab
     "🎯 Kuis (1–100 Soal)",
     "👨‍🏫 Prof AI (Diskusi & Bantu Tugas)",
     "🧾 Draf Jurnal & Siklus",
-    "🎓 Mode Dosen (Kuis, Ulangan & UTS)",
+    "🎓 Mode Dosen (Soal & Hasil Peserta)",
     "🤝 Mabar Lintas Perangkat",
     "📊 Analisis APBD & Anggaran",
     "🌐 English Akuntansi",
@@ -1128,50 +1159,68 @@ tab_quiz, tab_prof, tab_jurnal, tab_dosen, tab_mabar, tab_apbd, tab_english, tab
 
 
 # =====================================================
-# TAB 1: KUIS
+# TAB 1: KUIS & PAKET SOAL DOSEN (WAKTU BEBAS + TERKUNCI)
 # =====================================================
 
 with tab_quiz:
     st.markdown(
-        "<div class='fq-card'><h4>Mode Kuis & Ujian Akuntansi (60 Detik per Soal)</h4>"
-        "<p>Pilih jumlah soal sampai 100 soal, jenjang Siswa atau Mahasiswa/i, atau muat paket soal buatan Dosen dengan kode ujian.</p></div>",
+        "<div class='fq-card'><h4>Mode Kuis & Ujian Akuntansi (Waktu Bebas & Terkunci Saat Habis)</h4>"
+        "<p>Atur sendiri durasi detik per soal, pilih jumlah soal sampai 100 soal, atau kerjakan paket soal/ulangan/UTS buatan Dosen.</p></div>",
         unsafe_allow_html=True
     )
 
+    SHARED_STORE = load_shared_store()
+    SHARED_EXAMS = SHARED_STORE["dosen_exams"]
+
     qs = st.session_state.quiz_state
+    qp_exam = str(st.query_params.get("exam", "")).strip().upper()
 
+    st.markdown("#### Akses Paket Soal / Ulangan / UTS dari Dosen")
     if SHARED_EXAMS:
-        with st.expander("Muat Paket Soal / Ulangan / UTS dari Dosen"):
-            exam_codes = list(SHARED_EXAMS.keys())
-            chosen_exam_code = st.selectbox("Pilih Kode Paket Dosen", exam_codes)
-            ex_obj = SHARED_EXAMS[chosen_exam_code]
-            st.write(f"Judul: {ex_obj['title']} | Jenis: {ex_obj['assessment_type']} | Topik: {ex_obj['topic']} ({len(ex_obj['questions'])} soal)")
-            if st.button("Mulai Paket Soal Dosen Ini"):
-                st.session_state.quiz_state = {
-                    "active": True,
-                    "finished": False,
-                    "topic": ex_obj["topic"],
-                    "jenjang": "Mahasiswa/i",
-                    "assessment_type": ex_obj["assessment_type"],
-                    "total_questions": len(ex_obj["questions"]),
-                    "questions": ex_obj["questions"],
-                    "current_idx": 0,
-                    "score": 0,
-                    "answers_log": [],
-                    "q_start_ts": datetime.now().timestamp()
-                }
-                record_daily_play()
-                st.rerun()
+        exam_codes = list(SHARED_EXAMS.keys())
+        default_ex_idx = exam_codes.index(qp_exam) if qp_exam in exam_codes else 0
+        chosen_exam_code = st.selectbox("Pilih Paket Soal Dosen yang Tersedia", exam_codes, index=default_ex_idx)
+        ex_obj = SHARED_EXAMS[chosen_exam_code]
+        ex_sec = int(ex_obj.get("time_per_question", 60))
+        st.info(
+            f"Kode: {chosen_exam_code} | Judul: {ex_obj['title']} | Jenis: {ex_obj['assessment_type']} | "
+            f"Topik: {ex_obj['topic']} | {len(ex_obj['questions'])} soal | {ex_sec} detik/soal"
+        )
+        if st.button("Mulai Paket Soal Dosen Ini", type="primary"):
+            st.session_state.quiz_state = {
+                "active": True,
+                "finished": False,
+                "exam_code": chosen_exam_code,
+                "topic": ex_obj["topic"],
+                "jenjang": "Mahasiswa/i",
+                "assessment_type": ex_obj["assessment_type"],
+                "time_per_question": ex_sec,
+                "total_questions": len(ex_obj["questions"]),
+                "questions": ex_obj["questions"],
+                "current_idx": 0,
+                "score": 0,
+                "answers_log": [],
+                "q_start_ts": datetime.now().timestamp(),
+                "submitted_to_dosen": False
+            }
+            record_daily_play()
+            st.rerun()
+    else:
+        st.caption("Belum ada paket soal Dosen yang tersimpan. Dosen bisa menyetel soal di tab 'Mode Dosen (Soal & Hasil Peserta)'.")
 
-    col_q1, col_q2, col_q3 = st.columns([2.2, 1, 1])
+    st.divider()
+    st.markdown("#### Mulai Kuis Mandiri")
+    col_q1, col_q2, col_q3, col_q4 = st.columns([2.2, 1, 1, 1])
     with col_q1:
         q_topic = st.selectbox("Topik Akuntansi", MATERI_AKUNTANSI, key="quiz_topic_select")
     with col_q2:
         q_jenjang = st.selectbox("Jenjang", ["Siswa", "Mahasiswa/i"], index=0 if profile["jenjang"] == "Siswa" else 1, key="quiz_jenjang_select")
     with col_q3:
         q_count = st.number_input("Jumlah Soal (1–100)", min_value=1, max_value=100, value=10, step=1, key="quiz_count_input")
+    with col_q4:
+        q_duration = st.number_input("Waktu / Soal (detik)", min_value=10, max_value=600, value=60, step=5, key="quiz_duration_input")
 
-    if st.button("Mulai Kuis Baru", type="primary"):
+    if st.button("Mulai Kuis Baru"):
         with st.spinner(f"Menyiapkan {int(q_count)} soal {q_topic}..."):
             all_q = []
             remaining = int(q_count)
@@ -1193,15 +1242,18 @@ with tab_quiz:
             st.session_state.quiz_state = {
                 "active": True,
                 "finished": False,
+                "exam_code": None,
                 "topic": q_topic,
                 "jenjang": q_jenjang,
                 "assessment_type": "Kuis",
+                "time_per_question": int(q_duration),
                 "total_questions": len(all_q),
                 "questions": all_q,
                 "current_idx": 0,
                 "score": 0,
                 "answers_log": [],
-                "q_start_ts": datetime.now().timestamp()
+                "q_start_ts": datetime.now().timestamp(),
+                "submitted_to_dosen": False
             }
             record_daily_play()
             profile["total_xp"] += 15
@@ -1210,52 +1262,90 @@ with tab_quiz:
     if qs["active"] and not qs["finished"] and qs["questions"]:
         idx = qs["current_idx"]
         q_item = qs["questions"][idx]
-        elapsed = int(datetime.now().timestamp() - (qs["q_start_ts"] or datetime.now().timestamp()))
-        remaining_sec = max(0, 60 - elapsed)
+        limit_sec = int(qs.get("time_per_question", 60))
+        elapsed = max(0, int(datetime.now().timestamp() - (qs["q_start_ts"] or datetime.now().timestamp())))
+        remaining_sec = max(0, limit_sec - elapsed)
+        is_locked = (remaining_sec == 0)
 
         st.progress((idx + 1) / qs["total_questions"])
-        c_info1, c_info2, c_info3 = st.columns(3)
+        c_info1, c_info2, c_info3, c_info4 = st.columns(4)
         c_info1.metric("Soal", f"{idx + 1} / {qs['total_questions']}")
         c_info2.metric("Skor", f"{qs['score']} Benar")
         c_info3.metric("Sisa Waktu", f"{remaining_sec} detik")
+        c_info4.metric("Status Soal", "🔒 Terkunci" if is_locked else "🟢 Aktif")
 
-        if remaining_sec == 0:
-            st.warning("Waktu 1 menit untuk soal ini telah habis.")
+        if is_locked:
+            st.error("Waktu soal telah habis dan soal terkunci! Klik 'Lanjut Soal Berikutnya (Terkunci)' untuk mencatat soal ini sebagai waktu habis.")
 
         st.markdown(f"<div class='fq-card'><h4>{q_item['question']}</h4></div>", unsafe_allow_html=True)
 
         letters = ["A", "B", "C", "D"]
         labeled_options = [f"{letters[i]}. {q_item['options'][i]}" for i in range(4)]
-        chosen_label = st.radio("Pilih jawabanmu:", labeled_options, key=f"q_radio_{idx}")
+        chosen_label = st.radio("Pilih jawabanmu:", labeled_options, key=f"q_radio_{idx}", disabled=is_locked)
 
-        if st.button("Kirim Jawaban", type="primary"):
-            chosen_idx = labeled_options.index(chosen_label)
-            is_correct = (chosen_idx == q_item["correct_index"]) and (remaining_sec > 0 or chosen_idx >= 0)
-            if is_correct:
-                qs["score"] += 1
-                profile["total_xp"] += 10
+        col_act_q1, col_act_q2 = st.columns([2, 1])
+        with col_act_q1:
+            if st.button("Kirim Jawaban", type="primary", disabled=is_locked):
+                chosen_idx = labeled_options.index(chosen_label)
+                is_correct = (chosen_idx == q_item["correct_index"])
+                if is_correct:
+                    qs["score"] += 1
+                    profile["total_xp"] += 10
 
-            qs["answers_log"].append({
-                "No": idx + 1,
-                "Pertanyaan": q_item["question"],
-                "Jawaban Kamu": labeled_options[chosen_idx],
-                "Kunci Jawaban": labeled_options[q_item["correct_index"]],
-                "Status": "Benar" if is_correct else "Perlu Diulas",
-                "Penjelasan": q_item["explanation"]
-            })
+                qs["answers_log"].append({
+                    "No": idx + 1,
+                    "Pertanyaan": q_item["question"],
+                    "Jawaban Kamu": labeled_options[chosen_idx],
+                    "Kunci Jawaban": labeled_options[q_item["correct_index"]],
+                    "Status": "Benar" if is_correct else "Salah",
+                    "Penjelasan": q_item["explanation"]
+                })
 
-            if idx + 1 < qs["total_questions"]:
-                qs["current_idx"] += 1
-                qs["q_start_ts"] = datetime.now().timestamp()
-            else:
-                qs["finished"] = True
-                record_daily_play()
-            st.rerun()
+                if idx + 1 < qs["total_questions"]:
+                    qs["current_idx"] += 1
+                    qs["q_start_ts"] = datetime.now().timestamp()
+                else:
+                    qs["finished"] = True
+                    record_daily_play()
+                st.rerun()
+
+        with col_act_q2:
+            if is_locked and st.button("Lanjut Soal Berikutnya (Terkunci)"):
+                qs["answers_log"].append({
+                    "No": idx + 1,
+                    "Pertanyaan": q_item["question"],
+                    "Jawaban Kamu": "(Waktu Habis - Terkunci)",
+                    "Kunci Jawaban": labeled_options[q_item["correct_index"]],
+                    "Status": "Waktu Habis (Terkunci)",
+                    "Penjelasan": q_item["explanation"]
+                })
+                if idx + 1 < qs["total_questions"]:
+                    qs["current_idx"] += 1
+                    qs["q_start_ts"] = datetime.now().timestamp()
+                else:
+                    qs["finished"] = True
+                    record_daily_play()
+                st.rerun()
 
     elif qs["finished"]:
         total_q = qs["total_questions"]
         benar = qs["score"]
         persen = round((benar / max(1, total_q)) * 100, 1)
+
+        # Jika berasal dari paket soal Dosen, simpan hasil peserta ke paket ujian Dosen
+        ex_code = qs.get("exam_code")
+        if ex_code and ex_code in SHARED_EXAMS and not qs.get("submitted_to_dosen"):
+            SHARED_EXAMS[ex_code]["submissions"].append({
+                "Peserta": profile["nickname"],
+                "Email": profile["email"],
+                "Skor Benar": benar,
+                "Total Soal": total_q,
+                "Nilai (%)": persen,
+                "Waktu Submit": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "Detail Jawaban": qs["answers_log"]
+            })
+            save_shared_store(SHARED_STORE)
+            qs["submitted_to_dosen"] = True
 
         st.success(f"Selesai! Skor kamu: {benar}/{total_q} ({persen}%).")
         st.dataframe(pd.DataFrame(qs["answers_log"]), use_container_width=True)
@@ -1512,106 +1602,196 @@ with tab_jurnal:
 
 
 # =====================================================
-# TAB 4: MODE DOSEN (BUAT SOAL KUIS, ULANGAN & UTS)
+# TAB 4: MODE DOSEN (STEL SOAL SENDIRI / AI + LIHAT HASIL PESERTA)
 # =====================================================
 
 with tab_dosen:
     st.markdown(
-        "<div class='fq-card'><h4>Mode Dosen — Pembuat Soal Kuis, Ulangan & UTS</h4>"
-        "<p>Dosen dapat menyusun paket soal Kuis, Ulangan Harian, atau UTS untuk mahasiswa/i lengkap dengan kunci jawaban, "
-        "pembahasan, dan Kode Ujian yang dapat langsung dimuat di tab Kuis.</p></div>",
+        "<div class='fq-card'><h4>Mode Dosen — Setel Soal & Pantau Hasil Peserta (Ala Kuis)</h4>"
+        "<p>Dosen dapat menyetel soal sendiri secara manual atau dengan bantuan AI, menentukan durasi waktu per soal, "
+        "lalu memantau hasil & jawaban peserta yang mengerjakan paket soal tersebut (terpisah dari Mabar).</p></div>",
         unsafe_allow_html=True
     )
 
-    col_d1, col_d2, col_d3, col_d4 = st.columns(4)
-    with col_d1:
-        dosen_type = st.selectbox("Jenis Asesmen", ["Kuis", "Ulangan", "UTS"], key="dosen_type_sel")
-    with col_d2:
-        dosen_topic = st.selectbox("Mata Kuliah / Topik", MATERI_AKUNTANSI, key="dosen_topic_sel")
-    with col_d3:
-        dosen_diff = st.selectbox("Tingkat Kesulitan", ["Dasar", "Menengah", "Lanjutan / Analisis"], key="dosen_diff_sel")
-    with col_d4:
-        dosen_count = st.number_input("Jumlah Soal", min_value=3, max_value=50, value=10, step=1, key="dosen_count_sel")
+    SHARED_STORE = load_shared_store()
+    SHARED_EXAMS = SHARED_STORE["dosen_exams"]
 
-    col_d5, col_d6 = st.columns([2, 1])
-    with col_d5:
-        dosen_title = st.text_input("Judul Paket Soal / Ujian", value=f"{dosen_type} - {MATERI_AKUNTANSI[0]}")
-    with col_d6:
-        dosen_code_inp = st.text_input("Kode Ujian", value=f"DOSEN-{random.randint(100, 999)}")
+    sub_dosen_buat, sub_dosen_hasil = st.tabs([
+        "✍️ Setel Soal (Kuis / Ulangan / UTS)",
+        "📋 Hasil & Jawaban Peserta"
+    ])
 
-    if st.button("Generate Paket Soal untuk Mahasiswa/i", type="primary"):
-        clean_exam_code = "".join(c for c in dosen_code_inp.strip().upper() if c.isalnum() or c in ("-", "_")) or "DOSEN-101"
-        with st.spinner(f"Menyusun {int(dosen_count)} soal {dosen_type} ({dosen_diff})..."):
-            generated_items = []
-            rem = int(dosen_count)
-            b_idx = 0
-            while rem > 0:
-                tk = min(10, rem)
-                generated_items.extend(generate_quiz_batch(
-                    topic=dosen_topic,
-                    jenjang="Mahasiswa/i",
-                    bahasa=profile["bahasa"],
-                    count=tk,
-                    seed_offset=b_idx * 10 + sum(ord(x) for x in clean_exam_code),
-                    assessment_type=dosen_type,
-                    difficulty=dosen_diff
-                ))
-                rem -= tk
-                b_idx += 1
+    with sub_dosen_buat:
+        col_d1, col_d2, col_d3, col_d4, col_d5 = st.columns([1.2, 2, 1.3, 0.9, 1.1])
+        with col_d1:
+            dosen_type = st.selectbox("Jenis", ["Kuis", "Ulangan", "UTS"], key="dosen_type_sel")
+        with col_d2:
+            dosen_topic = st.selectbox("Topik", MATERI_AKUNTANSI, key="dosen_topic_sel")
+        with col_d3:
+            dosen_diff = st.selectbox("Kesulitan", ["Dasar", "Menengah", "Lanjutan / Analisis"], key="dosen_diff_sel")
+        with col_d4:
+            dosen_count = st.number_input("Jumlah", min_value=1, max_value=50, value=5, step=1, key="dosen_count_sel")
+        with col_d5:
+            dosen_sec = st.number_input("Detik / Soal", min_value=10, max_value=600, value=60, step=5, key="dosen_sec_sel")
 
-            pkg = {
-                "code": clean_exam_code,
-                "title": dosen_title.strip() or f"{dosen_type} - {dosen_topic}",
-                "assessment_type": dosen_type,
-                "topic": dosen_topic,
-                "difficulty": dosen_diff,
-                "created_by": profile["nickname"],
-                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                "questions": generated_items
-            }
-            SHARED_EXAMS[clean_exam_code] = pkg
-            st.session_state.dosen_last_package = pkg
-            record_daily_play()
-            st.success(f"Paket {dosen_type} dengan kode '{clean_exam_code}' berhasil dibuat dan siap dipakai mahasiswa/i!")
-            st.rerun()
+        col_d6, col_d7 = st.columns([2, 1])
+        with col_d6:
+            dosen_title = st.text_input("Judul Paket Soal", value=f"{dosen_type} - {MATERI_AKUNTANSI[0]}")
+        with col_d7:
+            dosen_code_inp = st.text_input("Kode Ujian", value=f"DOSEN-{random.randint(100, 999)}")
 
-    active_pkg = st.session_state.dosen_last_package
-    if active_pkg:
-        st.markdown(
-            f"<div class='fq-card'><h4>Paket Tersimpan: {active_pkg['title']} (Kode: {active_pkg['code']})</h4>"
-            f"<p>Jenis: {active_pkg['assessment_type']} • Kesulitan: {active_pkg['difficulty']} • Jumlah: {len(active_pkg['questions'])} Soal</p></div>",
-            unsafe_allow_html=True
-        )
+        col_gen_btn1, col_gen_btn2 = st.columns([1.4, 1.4])
+        with col_gen_btn1:
+            if st.button("Generate Draf Soal dengan AI"):
+                with st.spinner("Menyusun draf soal..."):
+                    st.session_state.dosen_draft_questions = generate_quiz_batch(
+                        topic=dosen_topic,
+                        jenjang="Mahasiswa/i",
+                        bahasa=profile["bahasa"],
+                        count=int(dosen_count),
+                        seed_offset=random.randint(1, 999),
+                        assessment_type=dosen_type,
+                        difficulty=dosen_diff
+                    )
+                st.rerun()
+        with col_gen_btn2:
+            if st.button("Tambah 1 Soal Manual Kosong"):
+                st.session_state.dosen_draft_questions.append({
+                    "question": "Tuliskan pertanyaan soal akuntansi di sini...",
+                    "options": ["Pilihan A", "Pilihan B", "Pilihan C", "Pilihan D"],
+                    "correct_index": 0,
+                    "explanation": "Tuliskan pembahasan jawaban di sini."
+                })
+                st.rerun()
 
-        letters = ["A", "B", "C", "D"]
-        key_rows = []
-        for i_q, item_q in enumerate(active_pkg["questions"], start=1):
-            corr_i = item_q["correct_index"]
-            key_rows.append({
-                "No": i_q,
-                "Soal": item_q["question"],
-                "Opsi A": item_q["options"][0],
-                "Opsi B": item_q["options"][1],
-                "Opsi C": item_q["options"][2],
-                "Opsi D": item_q["options"][3],
-                "Kunci Jawaban": f"{letters[corr_i]}. {item_q['options'][corr_i]}",
-                "Pembahasan": item_q["explanation"]
-            })
-        st.dataframe(pd.DataFrame(key_rows), use_container_width=True)
+        st.markdown("##### Editor / Penyetelan Butir Soal Dosen")
+        draft_q_list = st.session_state.dosen_draft_questions
+        if not draft_q_list:
+            st.caption("Belum ada butir soal di draf. Klik 'Generate Draf Soal dengan AI' atau 'Tambah 1 Soal Manual Kosong'.")
+        else:
+            letters = ["A", "B", "C", "D"]
+            for idx_dq, dq in enumerate(draft_q_list):
+                with st.expander(f"Soal #{idx_dq + 1}: {dq['question'][:75]}", expanded=(idx_dq == 0)):
+                    dq["question"] = st.text_input(
+                        f"Pertanyaan Soal #{idx_dq + 1}",
+                        value=dq["question"],
+                        key=f"dq_q_{idx_dq}"
+                    )
+                    c_o1, c_o2 = st.columns(2)
+                    with c_o1:
+                        dq["options"][0] = st.text_input(f"Opsi A (#{idx_dq + 1})", value=dq["options"][0], key=f"dq_a_{idx_dq}")
+                        dq["options"][2] = st.text_input(f"Opsi C (#{idx_dq + 1})", value=dq["options"][2], key=f"dq_c_{idx_dq}")
+                    with c_o2:
+                        dq["options"][1] = st.text_input(f"Opsi B (#{idx_dq + 1})", value=dq["options"][1], key=f"dq_b_{idx_dq}")
+                        dq["options"][3] = st.text_input(f"Opsi D (#{idx_dq + 1})", value=dq["options"][3], key=f"dq_d_{idx_dq}")
+
+                    cur_corr = int(dq.get("correct_index", 0))
+                    if cur_corr < 0 or cur_corr > 3:
+                        cur_corr = 0
+                    chosen_key_letter = st.selectbox(
+                        f"Kunci Jawaban Benar (#{idx_dq + 1})",
+                        letters,
+                        index=cur_corr,
+                        key=f"dq_corr_{idx_dq}"
+                    )
+                    dq["correct_index"] = letters.index(chosen_key_letter)
+                    dq["explanation"] = st.text_input(
+                        f"Pembahasan (#{idx_dq + 1})",
+                        value=dq.get("explanation", ""),
+                        key=f"dq_exp_{idx_dq}"
+                    )
+                    if st.button(f"Hapus Soal #{idx_dq + 1}", key=f"dq_del_{idx_dq}"):
+                        st.session_state.dosen_draft_questions.pop(idx_dq)
+                        st.rerun()
+
+        if st.button("Simpan & Publikasikan Paket Soal ke Mahasiswa/i", type="primary"):
+            if not st.session_state.dosen_draft_questions:
+                st.warning("Tambahkan atau generate minimal 1 soal terlebih dahulu.")
+            else:
+                clean_exam_code = "".join(
+                    c for c in dosen_code_inp.strip().upper() if c.isalnum() or c in ("-", "_")
+                ) or "DOSEN-101"
+                existing_subs = SHARED_EXAMS.get(clean_exam_code, {}).get("submissions", [])
+                pkg = {
+                    "code": clean_exam_code,
+                    "title": dosen_title.strip() or f"{dosen_type} - {dosen_topic}",
+                    "assessment_type": dosen_type,
+                    "topic": dosen_topic,
+                    "difficulty": dosen_diff,
+                    "time_per_question": int(dosen_sec),
+                    "created_by": profile["nickname"],
+                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "questions": json.loads(json.dumps(st.session_state.dosen_draft_questions)),
+                    "submissions": existing_subs
+                }
+                SHARED_EXAMS[clean_exam_code] = pkg
+                save_shared_store(SHARED_STORE)
+                st.session_state.dosen_last_package = pkg
+                record_daily_play()
+                st.success(f"Paket {dosen_type} kode '{clean_exam_code}' ({int(dosen_sec)} detik/soal) berhasil dipublikasikan!")
+                st.rerun()
+
+    with sub_dosen_hasil:
+        if not SHARED_EXAMS:
+            st.info("Belum ada paket soal Dosen yang dibuat.")
+        else:
+            ex_list = list(SHARED_EXAMS.keys())
+            sel_ex_code = st.selectbox("Pilih Paket Soal untuk Melihat Hasil Peserta", ex_list, key="dosen_res_sel")
+            ex_data = SHARED_EXAMS[sel_ex_code]
+            subs = ex_data.get("submissions", [])
+
+            st.markdown(
+                f"<div class='fq-card'><h4>Rekap Hasil: {ex_data['title']} (Kode: {sel_ex_code})</h4>"
+                f"<p>Jenis: {ex_data['assessment_type']} • Jumlah Soal: {len(ex_data['questions'])} • Total Peserta Submit: {len(subs)}</p></div>",
+                unsafe_allow_html=True
+            )
+
+            if st.button("🔄 Refresh Hasil Peserta"):
+                st.rerun()
+
+            if not subs:
+                st.warning("Belum ada peserta yang menyelesaikan paket soal ini.")
+            else:
+                rekap_rows = [
+                    {
+                        "No": i + 1,
+                        "Peserta": s["Peserta"],
+                        "Email": s["Email"],
+                        "Skor Benar": f"{s['Skor Benar']} / {s['Total Soal']}",
+                        "Nilai (%)": s["Nilai (%)"],
+                        "Waktu Submit": s["Waktu Submit"]
+                    }
+                    for i, s in enumerate(subs)
+                ]
+                st.dataframe(pd.DataFrame(rekap_rows), use_container_width=True)
+
+                peserta_names = [f"{i + 1}. {s['Peserta']} ({s['Waktu Submit']})" for i, s in enumerate(subs)]
+                chosen_p_idx = st.selectbox(
+                    "Pilih peserta untuk melihat detail jawaban tiap soal:",
+                    range(len(peserta_names)),
+                    format_func=lambda i: peserta_names[i],
+                    key="dosen_detail_peserta_idx"
+                )
+                detail_ans = subs[chosen_p_idx].get("Detail Jawaban", [])
+                if detail_ans:
+                    st.dataframe(pd.DataFrame(detail_ans), use_container_width=True)
 
 
 # =====================================================
-# TAB 5: MABAR LINTAS PERANGKAT
+# TAB 5: MABAR LINTAS PERANGKAT (WAKTU BEBAS + TERKUNCI)
 # =====================================================
 
 with tab_mabar:
     st.markdown(
-        "<div class='fq-card'><h4>Mabar Lintas Perangkat (HP / Laptop Berbeda)</h4>"
-        "<p>1) Host membuat Room lalu membagikan Kode Room ke teman. "
+        "<div class='fq-card'><h4>Mabar Lintas Perangkat (Waktu Bebas & Terkunci Saat Habis)</h4>"
+        "<p>1) Host membuat Room, mengatur durasi detik per soal, lalu membagikan Kode Room ke teman. "
         "2) Teman membuka aplikasi di HP/laptop lain, memasukkan Kode Room yang sama, lalu klik Gabung Room. "
-        "3) Soal yang muncul sama persis dan skor setiap perangkat langsung masuk ke papan peringkat bersama.</p></div>",
+        "3) Jika waktu per soal habis, soal otomatis terkunci dan tercatat waktu habis.</p></div>",
         unsafe_allow_html=True
     )
+
+    SHARED_STORE = load_shared_store()
+    SHARED_ROOMS = SHARED_STORE["rooms"]
 
     mc = st.session_state.mabar_client
     default_code = mc["active_room"] or f"AKUN-{random.randint(100, 999)}"
@@ -1623,7 +1803,11 @@ with tab_mabar:
         host_room_code = st.text_input("Kode Room Baru", value=default_code, key="host_room_code_inp")
         host_topic = st.selectbox("Topik Mabar", MATERI_AKUNTANSI, key="host_mabar_topic")
         host_jenjang = st.selectbox("Jenjang", ["Siswa", "Mahasiswa/i"], index=0 if profile["jenjang"] == "Siswa" else 1, key="host_mabar_jenjang")
-        host_rounds = st.number_input("Jumlah Soal Mabar", min_value=3, max_value=20, value=5, step=1, key="host_mabar_rounds")
+        c_hr1, c_hr2 = st.columns(2)
+        with c_hr1:
+            host_rounds = st.number_input("Jumlah Soal", min_value=3, max_value=20, value=5, step=1, key="host_mabar_rounds")
+        with c_hr2:
+            host_sec = st.number_input("Waktu / Soal (detik)", min_value=10, max_value=600, value=60, step=5, key="host_mabar_sec")
 
         if st.button("Buat & Masuk Room Sekarang", type="primary"):
             clean_code = "".join(c for c in host_room_code.strip().upper() if c.isalnum() or c in ("-", "_")) or "AKUN-888"
@@ -1641,6 +1825,7 @@ with tab_mabar:
                     "host": player_key,
                     "topic": host_topic,
                     "jenjang": host_jenjang,
+                    "time_per_question": int(host_sec),
                     "created_at": datetime.now().strftime("%H:%M:%S"),
                     "questions": q_list,
                     "players": {
@@ -1652,6 +1837,7 @@ with tab_mabar:
                         }
                     }
                 }
+                save_shared_store(SHARED_STORE)
                 mc["active_room"] = clean_code
                 mc["q_index"] = 0
                 mc["round_start_ts"] = datetime.now().timestamp()
@@ -1663,9 +1849,13 @@ with tab_mabar:
 
     with col_setup2:
         st.markdown("#### B. Gabung Room Teman (Dari Perangkat Lain)")
+        available_codes = list(SHARED_ROOMS.keys())
+        qp_room_now = str(st.query_params.get("room", mc["active_room"])).strip().upper()
+        suggested_code = qp_room_now if qp_room_now else (available_codes[-1] if available_codes else "")
+
         join_code_inp = st.text_input(
-            "Masukkan Kode Room dari Teman",
-            value=str(st.query_params.get("room", mc["active_room"])).upper(),
+            "Masukkan / Konfirmasi Kode Room",
+            value=suggested_code,
             placeholder="Contoh: AKUN-888",
             key="join_room_code_inp"
         )
@@ -1676,10 +1866,12 @@ with tab_mabar:
         )
 
         if st.button("Gabung Room Teman", type="primary"):
+            SHARED_STORE = load_shared_store()
+            SHARED_ROOMS = SHARED_STORE["rooms"]
             target_code = "".join(c for c in join_code_inp.strip().upper() if c.isalnum() or c in ("-", "_"))
             if not target_code or target_code not in SHARED_ROOMS:
                 st.error(
-                    f"Room '{target_code or '-'}' belum ditemukan. Pastikan Host sudah klik 'Buat & Masuk Room Sekarang' "
+                    f"Room '{target_code or '-'}' belum ditemukan di server. Pastikan Host sudah klik 'Buat & Masuk Room Sekarang' "
                     f"dan kode room yang dimasukkan sama persis."
                 )
             else:
@@ -1694,6 +1886,7 @@ with tab_mabar:
                         "status": "Sedang Bermain",
                         "updated_at": datetime.now().strftime("%H:%M:%S")
                     }
+                save_shared_store(SHARED_STORE)
                 mc["active_room"] = target_code
                 mc["q_index"] = room_obj["players"][player_key]["answered"]
                 mc["round_start_ts"] = datetime.now().timestamp()
@@ -1703,7 +1896,7 @@ with tab_mabar:
                 st.rerun()
 
         if SHARED_ROOMS:
-            st.caption("Room Aktif Saat Ini:")
+            st.caption("Room Aktif di Server:")
             for r_code, r_data in list(SHARED_ROOMS.items())[-5:]:
                 st.write(f"• Kode: {r_code} — Topik: {r_data['topic']} ({len(r_data['players'])} pemain)")
 
@@ -1718,6 +1911,7 @@ with tab_mabar:
                 "status": "Sedang Bermain",
                 "updated_at": datetime.now().strftime("%H:%M:%S")
             }
+            save_shared_store(SHARED_STORE)
 
         st.divider()
         col_bar1, col_bar2 = st.columns([3, 1])
@@ -1727,7 +1921,7 @@ with tab_mabar:
                 f"Bagikan kode '{active_code}' atau parameter ?room={active_code} ke HP/laptop teman!"
             )
         with col_bar2:
-            if st.button("🔄 Refresh Skor Teman"):
+            if st.button("🔄 Refresh Skor & Timer"):
                 st.rerun()
 
         st.code(f"Kode Undangan: {active_code}   |   Parameter Link: ?room={quote(active_code)}", language="text")
@@ -1736,6 +1930,7 @@ with tab_mabar:
         total_r = len(q_list)
         q_idx = mc["q_index"]
         my_record = room_data["players"][player_key]
+        room_limit_sec = int(room_data.get("time_per_question", 60))
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Kode Room", active_code)
@@ -1745,8 +1940,18 @@ with tab_mabar:
 
         if q_idx < total_r:
             cur_q = q_list[q_idx]
-            elapsed_r = max(0, int(datetime.now().timestamp() - (mc["round_start_ts"] or datetime.now().timestamp())))
-            speed_bonus = max(0, 15 - (elapsed_r // 4))
+            if not mc.get("round_start_ts"):
+                mc["round_start_ts"] = datetime.now().timestamp()
+            elapsed_r = max(0, int(datetime.now().timestamp() - mc["round_start_ts"]))
+            sisa_detik = max(0, room_limit_sec - elapsed_r)
+            mabar_locked = (sisa_detik == 0)
+            speed_bonus = max(0, 15 - (elapsed_r // 4)) if not mabar_locked else 0
+
+            st.progress(min(1.0, sisa_detik / max(1, room_limit_sec)))
+            st.caption(f"Sisa Waktu Soal Ini: {sisa_detik} detik  |  Potensi Bonus Kecepatan: +{speed_bonus} pts")
+
+            if mabar_locked:
+                st.error("Waktu soal telah habis dan soal terkunci! Klik 'Lanjut Soal Berikutnya (Terkunci)' untuk melanjutkan.")
 
             st.markdown(
                 f"<div class='fq-card'><h4>Soal {q_idx + 1} dari {total_r}</h4>"
@@ -1759,35 +1964,59 @@ with tab_mabar:
             pilihan_mabar = st.radio(
                 "Pilih jawabanmu:",
                 mabar_labels,
-                key=f"shared_mabar_opt_{active_code}_{player_key}_{q_idx}"
+                key=f"shared_mabar_opt_{active_code}_{player_key}_{q_idx}",
+                disabled=mabar_locked
             )
 
-            if st.button("Kirim Jawaban Mabar", type="primary"):
-                chosen_i = mabar_labels.index(pilihan_mabar)
-                correct_i = cur_q["correct_index"]
-                if chosen_i == correct_i:
-                    earned = 25 + speed_bonus
-                    my_record["score"] += earned
-                    res_label = f"Benar (+{earned} pts)"
-                else:
-                    res_label = f"Salah (Kunci: {letters[correct_i]})"
+            col_mb1, col_mb2 = st.columns([2, 1])
+            with col_mb1:
+                if st.button("Kirim Jawaban Mabar", type="primary", disabled=mabar_locked):
+                    chosen_i = mabar_labels.index(pilihan_mabar)
+                    correct_i = cur_q["correct_index"]
+                    if chosen_i == correct_i:
+                        earned = 25 + speed_bonus
+                        my_record["score"] += earned
+                        profile["total_xp"] += 10
+                        res_label = f"Benar (+{earned} pts)"
+                    else:
+                        res_label = f"Salah (Kunci: {letters[correct_i]})"
 
-                my_record["answered"] = q_idx + 1
-                my_record["updated_at"] = datetime.now().strftime("%H:%M:%S")
-                if q_idx + 1 >= total_r:
-                    my_record["status"] = "Selesai"
+                    my_record["answered"] = q_idx + 1
+                    my_record["updated_at"] = datetime.now().strftime("%H:%M:%S")
+                    if q_idx + 1 >= total_r:
+                        my_record["status"] = "Selesai"
+                    save_shared_store(SHARED_STORE)
 
-                mc["history"].append({
-                    "No": q_idx + 1,
-                    "Jawaban Kamu": mabar_labels[chosen_i],
-                    "Kunci Jawaban": mabar_labels[correct_i],
-                    "Hasil": res_label
-                })
-                mc["q_index"] += 1
-                mc["round_start_ts"] = datetime.now().timestamp()
-                st.rerun()
+                    mc["history"].append({
+                        "No": q_idx + 1,
+                        "Jawaban Kamu": mabar_labels[chosen_i],
+                        "Kunci Jawaban": mabar_labels[correct_i],
+                        "Hasil": res_label
+                    })
+                    mc["q_index"] += 1
+                    mc["round_start_ts"] = datetime.now().timestamp()
+                    st.rerun()
+
+            with col_mb2:
+                if mabar_locked and st.button("Lanjut Soal Berikutnya (Terkunci)"):
+                    correct_i = cur_q["correct_index"]
+                    my_record["answered"] = q_idx + 1
+                    my_record["updated_at"] = datetime.now().strftime("%H:%M:%S")
+                    if q_idx + 1 >= total_r:
+                        my_record["status"] = "Selesai"
+                    save_shared_store(SHARED_STORE)
+
+                    mc["history"].append({
+                        "No": q_idx + 1,
+                        "Jawaban Kamu": "(Waktu Habis - Terkunci)",
+                        "Kunci Jawaban": mabar_labels[correct_i],
+                        "Hasil": "Waktu Habis (Terkunci, 0 pts)"
+                    })
+                    mc["q_index"] += 1
+                    mc["round_start_ts"] = datetime.now().timestamp()
+                    st.rerun()
         else:
-            st.success(f"Kamu telah menyelesaikan seluruh soal di Room {active_code}! Klik 'Refresh Skor Teman' untuk melihat skor terbaru.")
+            st.success(f"Kamu telah menyelesaikan seluruh soal di Room {active_code}! Klik 'Refresh Skor & Timer' untuk melihat skor terbaru temanmu.")
 
         st.markdown("#### 🏆 Papan Peringkat Live Room")
         live_rows = []
